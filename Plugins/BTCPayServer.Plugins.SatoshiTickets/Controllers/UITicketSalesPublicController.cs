@@ -422,7 +422,7 @@ public class UITicketSalesPublicController(UriResolver uriResolver,
             Location = ticketEvent.Location,
             StartDate = ticketEvent.StartDate,
             EndDate = ticketEvent.EndDate,
-            PurchaseDate = order.PurchaseDate.Value,
+            PurchaseDate = order.PurchaseDate ?? order.CreatedAt,
             Tickets = tickets.Select(t => new TicketListViewModel
             {
                 FirstName = t.FirstName,
