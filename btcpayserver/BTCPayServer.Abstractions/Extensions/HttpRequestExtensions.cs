@@ -6,11 +6,7 @@ namespace BTCPayServer.Abstractions.Extensions;
 public static class HttpRequestExtensions
 {
     public static bool IsOnion(this HttpRequest request)
-    {
-        if (request?.Host.Host == null)
-            return false;
-        return request.Host.Host.EndsWith(".onion", StringComparison.OrdinalIgnoreCase);
-    }
+        => NetworkExtensions.IsOnionHost(request?.Host.Host);
 
     public static RequestBaseUrl GetRequestBaseUrl(this HttpRequest request) => new (request);
 
@@ -20,6 +16,16 @@ public static class HttpRequestExtensions
     public static Uri GetAbsoluteRootUri(this HttpRequest request)
     {
         return new Uri(request.GetAbsoluteRoot());
+    }
+
+    public static bool IsCrossOrigin(this HttpRequest request)
+    {
+        var origin = request.Headers.Origin.ToString();
+        if (origin.Length == 0)
+            return false;
+        return !Uri.TryCreate(origin, UriKind.Absolute, out var originUri) ||
+               !Uri.TryCreate($"{request.Scheme}://{request.Host.ToUriComponent()}", UriKind.Absolute, out var requestUri) ||
+               Uri.Compare(originUri, requestUri, UriComponents.SchemeAndServer, UriFormat.UriEscaped, StringComparison.OrdinalIgnoreCase) != 0;
     }
 
     public static string GetCurrentUrl(this HttpRequest request)

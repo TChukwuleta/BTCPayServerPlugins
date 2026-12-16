@@ -1,35 +1,43 @@
-﻿#nullable enable
+#nullable enable
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Filters;
 using BTCPayServer.Models;
+using BTCPayServer.Plugins.Monetization;
+using BTCPayServer.Plugins.Translations;
 using BTCPayServer.Services;
 using BTCPayServer.Views.UIStoreMembership;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Localization;
+using NicolasDorier.RateLimits;
 
 namespace BTCPayServer.Plugins.Subscriptions.Controllers;
 
 
 [AllowAnonymous]
+[Storefront]
 [Area(SubscriptionsPlugin.Area)]
-[Route("plan-checkout/{checkoutId}")]
+[Route("plan-checkout/{planCheckoutId}")]
 public class UIPlanCheckoutController(
     ApplicationDbContextFactory dbContextFactory,
     LinkGenerator linkGenerator,
     UriResolver uriResolver,
     IStringLocalizer stringLocalizer,
-    SubscriptionHostedService subsService)
+    TranslationsAccessor translationsAccessor,
+    SubscriptionHostedService subsService,
+    CallbackGenerator callbackGenerator)
     : UISubscriptionControllerBase(dbContextFactory, linkGenerator, stringLocalizer, subsService)
 {
     [HttpGet]
-    public async Task<IActionResult> PlanCheckout(string checkoutId)
+    public async Task<IActionResult> PlanCheckout(string planCheckoutId)
     {
         await using var ctx = DbContextFactory.CreateContext();
-        var checkout = await ctx.PlanCheckouts.GetCheckout(checkoutId);
+        var checkout = await ctx.PlanCheckouts.GetCheckout(planCheckoutId);
         var plan = checkout?.Plan;
         if (plan is null || checkout is null)
             return NotFound();
@@ -40,7 +48,8 @@ public class UIPlanCheckoutController(
             prefilledEmail = checkout.NewSubscriberEmail;
         var vm = new PlanCheckoutViewModel()
         {
-            CheckoutId = checkoutId,
+            CheckoutId = planCheckoutId,
+            BaseUrl = callbackGenerator.GetRequestBaseUrl(),
             StoreBranding = await StoreBrandingViewModel.CreateAsync(Request, uriResolver, plan.Offering.App.StoreData.GetStoreBlob()),
             StoreName = plan.Offering.App.StoreData.StoreName,
             Title = plan.Name,
@@ -53,28 +62,32 @@ public class UIPlanCheckoutController(
     }
 
     [HttpGet("~/plan-checkout/default-redirect")]
-    public async Task<IActionResult> PlanCheckoutDefaultRedirect(string? checkoutPlanId = null)
+    public async Task<IActionResult> PlanCheckoutDefaultRedirect(string? planCheckoutId = null)
     {
-        if (checkoutPlanId is null)
+        if (planCheckoutId is null)
             return NotFound();
         await using var ctx = DbContextFactory.CreateContext();
-        var checkout = await ctx.PlanCheckouts.GetCheckout(checkoutPlanId);
+        var checkout = await ctx.PlanCheckouts.GetCheckout(planCheckoutId);
         if (checkout is null)
             return NotFound();
 
+        var storeBlob = checkout.Plan.Offering.App.StoreData.GetStoreBlob();
+        await translationsAccessor.UseStoreLanguage(storeBlob.StorefrontLanguage);
         return View(new PlanCheckoutDefaultRedirectViewModel(checkout)
         {
-            StoreBranding = await StoreBrandingViewModel.CreateAsync(Request, uriResolver, checkout.Plan.Offering.App.StoreData.GetStoreBlob()),
+            StoreBranding = await StoreBrandingViewModel.CreateAsync(Request, uriResolver, storeBlob),
             StoreName = checkout.Plan.Offering.App.StoreData.StoreName,
         });
     }
 
     [HttpPost]
-    public async Task<IActionResult> PlanCheckout(string checkoutId, PlanCheckoutViewModel vm,
+    public async Task<IActionResult> PlanCheckout(string planCheckoutId, PlanCheckoutViewModel vm,
+        [FromServices] MonetizationSettings monetizationSettings,
+        [FromServices] IRateLimitService rateLimitService,
         CancellationToken cancellationToken = default)
     {
         await using var ctx = DbContextFactory.CreateContext();
-        var checkout = await ctx.PlanCheckouts.GetCheckout(checkoutId);
+        var checkout = await ctx.PlanCheckouts.GetCheckout(planCheckoutId);
         if (checkout is null)
             return NotFound();
         var checkoutInvoice = checkout.InvoiceId is null ? null : await ctx.Invoices.FindAsync([checkout.InvoiceId], cancellationToken);
@@ -97,7 +110,11 @@ public class UIPlanCheckoutController(
                 if (!vm.Email.IsValidEmail())
                     ModelState.AddModelError(nameof(vm.Email), "Invalid email format");
                 if (!ModelState.IsValid)
-                    return await PlanCheckout(checkoutId);
+                    return await PlanCheckout(planCheckoutId);
+
+                if (checkout.NewSubscriber && checkout.Plan.OfferingId == monetizationSettings.OfferingId &&
+                    !await rateLimitService.Throttle(ZoneLimits.Register, HttpContext.Connection.RemoteIpAddress, cancellationToken))
+                    return new TooManyRequestsResult(ZoneLimits.Register);
 
                 checkout.NewSubscriberEmail = vm.Email;
                 await ctx.SaveChangesAsync();
@@ -110,7 +127,7 @@ public class UIPlanCheckoutController(
                 if (sub is not null)
                 {
                     ModelState.AddModelError(nameof(vm.Email), "This email already has a subscription to this offering");
-                    return await PlanCheckout(checkoutId);
+                    return await PlanCheckout(planCheckoutId);
                 }
             }
         }
@@ -118,6 +135,6 @@ public class UIPlanCheckoutController(
         {
             ModelState.Remove(nameof(vm.Email));
         }
-        return await RedirectToPlanCheckoutPayment(checkoutId, cancellationToken);
+        return await RedirectToPlanCheckoutPayment(planCheckoutId, cancellationToken);
     }
 }

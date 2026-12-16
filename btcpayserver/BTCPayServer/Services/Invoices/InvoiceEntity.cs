@@ -34,12 +34,15 @@ namespace BTCPayServer.Services.Invoices
     }
     public class InvoiceMetadata : IHasAdditionalData
     {
+        public const int MaxPosDataLength = 65_536;
+
         public static readonly JsonSerializer MetadataSerializer;
         static InvoiceMetadata()
         {
             var seria = new JsonSerializer();
             seria.DefaultValueHandling = DefaultValueHandling.Ignore;
             seria.FloatParseHandling = FloatParseHandling.Decimal;
+            seria.MetadataPropertyHandling = MetadataPropertyHandling.Ignore;
             seria.ContractResolver = new CamelCasePropertyNamesContractResolver();
             MetadataSerializer = seria;
         }
@@ -49,6 +52,12 @@ namespace BTCPayServer.Services.Invoices
         {
             get => this.GetAdditionalData<string>("orderId");
             set => this.SetAdditionalData("orderId", value);
+        }
+        [JsonIgnore]
+        public string Comment
+        {
+            get => this.GetAdditionalData<string>("comment");
+            set => this.SetAdditionalData("comment", value);
         }
         [JsonIgnore]
         public string OrderUrl
@@ -167,7 +176,7 @@ namespace BTCPayServer.Services.Invoices
                 if (jt.Type == JTokenType.String)
                     try
                     {
-                        return JObject.Parse(jt.Value<string>());
+                        return JsonParser.ParseObject(jt.Value<string>());
                     }
                     catch
                     {
@@ -201,7 +210,7 @@ namespace BTCPayServer.Services.Invoices
                 {
                     try
                     {
-                        PosData = JObject.Parse(value);
+                        PosData = JsonParser.ParseObject(value);
                         return;
                     }
                     catch
@@ -285,8 +294,6 @@ namespace BTCPayServer.Services.Invoices
         public string StoreId { get; set; }
 
         public SpeedPolicy SpeedPolicy { get; set; }
-        [JsonProperty]
-        public string DefaultLanguage { get; set; }
         [JsonIgnore]
         public DateTimeOffset InvoiceTime { get; set; }
         public DateTimeOffset ExpirationTime { get; set; }
@@ -328,7 +335,7 @@ namespace BTCPayServer.Services.Invoices
         public decimal GetRate(CurrencyPair pair) => GetInvoiceRates().GetRate(pair);
 
 #pragma warning disable CS0618 // Type or member is obsolete
-        private RateBook GetInvoiceRates() => new RateBook(Currency, Rates);
+        internal RateBook GetInvoiceRates() => new RateBook(Currency, Rates);
 #pragma warning restore CS0618 // Type or member is obsolete
 
         public void AddRate(CurrencyPair pair, decimal rate)
@@ -393,6 +400,7 @@ namespace BTCPayServer.Services.Invoices
                 Currency = Currency
             };
             NetSettled = 0.0m;
+            GrossSettled = 0.0m;
             foreach (var payment in GetPayments(false))
             {
                 payment.Rate = GetInvoiceRate(payment.Currency);
@@ -403,7 +411,10 @@ namespace BTCPayServer.Services.Invoices
                     PaidAmount.Gross += payment.InvoicePaidAmount.Gross;
                     PaidAmount.Net += payment.InvoicePaidAmount.Net;
                     if (payment.Status == PaymentStatus.Settled)
+                    {
                         NetSettled += payment.InvoicePaidAmount.Net;
+                        GrossSettled += payment.InvoicePaidAmount.Gross;
+                    }
                 }
             }
             NetDue = Price - PaidAmount.Net;
@@ -485,10 +496,14 @@ namespace BTCPayServer.Services.Invoices
 
         private Uri FillPlaceholdersUri(string v)
         {
-            var uriStr = (v ?? string.Empty).Replace("{OrderId}", System.Web.HttpUtility.UrlEncode(Metadata.OrderId) ?? "", StringComparison.OrdinalIgnoreCase)
-                                     .Replace("{InvoiceId}", System.Web.HttpUtility.UrlEncode(Id) ?? "", StringComparison.OrdinalIgnoreCase)
-                                     // NOTE: Not recommended to depend on the status on client side, rather fetch invoice status via API instead
-                                     .Replace("{Status}", System.Web.HttpUtility.UrlEncode(Status.ToString()) ?? "", StringComparison.OrdinalIgnoreCase);
+            var template = TextTemplate.CreateUrlTemplate(v ?? string.Empty);
+            var uriStr = template.Render(new JObject
+            {
+                ["OrderId"] = Metadata.OrderId ?? string.Empty,
+                ["InvoiceId"] = Id,
+                // NOTE: Not recommended to depend on the status on client side, rather fetch invoice status via API instead
+                ["Status"] = Status.ToString()
+            });
             if (Uri.TryCreate(uriStr, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https"))
                 return uri;
             return null;
@@ -497,8 +512,6 @@ namespace BTCPayServer.Services.Invoices
         [JsonProperty]
         public bool RedirectAutomatically { get; set; }
         public bool FullNotifications { get; set; }
-        [JsonProperty]
-        public string NotificationEmail { get; set; }
 
         [JsonProperty("notificationURL")]
         public string NotificationURLTemplate { get; set; }
@@ -759,6 +772,12 @@ namespace BTCPayServer.Services.Invoices
         /// </summary>
         [JsonIgnore]
         public decimal NetSettled { get; private set; }
+
+        /// <summary>
+        /// Same as <see cref="Amounts.Gross"/> of <see cref="PaidAmount"/>, but only counting settled payments.
+        /// </summary>
+        [JsonIgnore]
+        public decimal GrossSettled { get; private set; }
         [JsonIgnore]
         public bool DisableAccounting { get; set; }
 
@@ -843,6 +862,9 @@ namespace BTCPayServer.Services.Invoices
         /// <summary>Total amount of this invoice</summary>
         public decimal TotalDue { get; set; }
 
+        /// <summary>Total amount of this invoice including fees from settled payments only</summary>
+        public decimal TotalDueSettled { get; set; }
+
         /// <summary>Amount of crypto remaining to pay this invoice</summary>
         public decimal Due { get; set; }
 
@@ -859,6 +881,11 @@ namespace BTCPayServer.Services.Invoices
         /// Total amount of the invoice paid after conversion to this crypto currency
         /// </summary>
         public decimal Paid { get; set; }
+
+        /// <summary>
+        /// Same as <see cref="Paid"/>, but only counting settled payments.
+        /// </summary>
+        public decimal PaidSettled { get; set; }
 
         /// <summary>
         /// Total amount of the invoice paid in this currency
@@ -947,22 +974,36 @@ namespace BTCPayServer.Services.Invoices
             if (i.MinimumNetDue > 0.0m)
             {
                 accounting.TxRequired++;
-                grossDue += rate * PaymentMethodFee;
+                grossDue += ToInvoiceCurrency(PaymentMethodFee, rate);
             }
-            accounting.TotalDue = Coins(grossDue / rate, divisibility);
-            accounting.Paid = Coins(i.PaidAmount.Gross / rate, divisibility);
+            accounting.TotalDue = Coins(grossDue, rate, divisibility);
+            accounting.TotalDueSettled = Coins(i.Price + i.GrossSettled - i.NetSettled, rate, divisibility);
+            accounting.Paid = Coins(i.PaidAmount.Gross, rate, divisibility);
+            accounting.PaidSettled = Coins(i.GrossSettled, rate, divisibility);
             accounting.PaymentMethodPaid = Coins(thisPaymentMethodPayments.Sum(p => p.PaidAmount.Gross), divisibility);
 
             // This one deal with the fact where it might looks like a slight over payment due to the dust of another payment method.
             // So if we detect the NetDue is zero, just cap dueUncapped to 0
             var dueUncapped = i.NetDue == 0.0m ? 0.0m : grossDue - i.PaidAmount.Gross;
-            accounting.DueUncapped = Coins(dueUncapped / rate, divisibility);
+            accounting.DueUncapped = Coins(dueUncapped, rate, divisibility);
             accounting.Due = Max(accounting.DueUncapped, 0.0m);
 
-            accounting.PaymentMethodFee = Coins((grossDue - i.Price) / rate, divisibility);
+            accounting.PaymentMethodFee = Coins(grossDue - i.Price, rate, divisibility);
 
-            accounting.MinimumTotalDue = Max(Smallest(divisibility), Coins((grossDue * (1.0m - ((decimal)i.PaymentTolerance / 100.0m))) / rate, divisibility));
+            accounting.MinimumTotalDue = Max(Smallest(divisibility), Coins(grossDue * (1.0m - ((decimal)i.PaymentTolerance / 100.0m)), rate, divisibility));
             return accounting;
+        }
+
+        public (decimal Paid, decimal TotalDue) CalculateRefundableAmounts()
+        {
+            var accounting = Calculate();
+            if (accounting.PaidSettled is 0 && accounting.Paid is 0 &&
+                ParentEntity is { Status: InvoiceStatus.Settled, ExceptionStatus: InvoiceExceptionStatus.Marked })
+            {
+                return (accounting.TotalDue, 0);
+            }
+
+            return (accounting.PaidSettled, accounting.TotalDueSettled);
         }
 
         private decimal Smallest(int precision)
@@ -978,6 +1019,15 @@ namespace BTCPayServer.Services.Invoices
         decimal Max(decimal a, decimal b) => a > b ? a : b;
 
         const decimal MaxCoinValue = decimal.MaxValue / 1_0000_0000m;
+        private static decimal Coins(decimal v, decimal rate, int precision)
+        {
+            if (rate is > 0m and < 1m)
+            {
+                var maxValueBeforeConversion = MaxCoinValue * rate;
+                v = Math.Clamp(v, -maxValueBeforeConversion, maxValueBeforeConversion);
+            }
+            return Coins(v / rate, precision);
+        }
         internal static decimal Coins(decimal v, int precision)
         {
             v = Extensions.RoundUp(v, precision);
@@ -985,6 +1035,14 @@ namespace BTCPayServer.Services.Invoices
             if (v > MaxCoinValue)
                 v = MaxCoinValue;
             return v;
+        }
+
+        internal static decimal ToInvoiceCurrency(decimal value, decimal rate)
+        {
+            var absoluteRate = Math.Abs(rate);
+            if (absoluteRate > 1m && Math.Abs(value) > MaxCoinValue / absoluteRate)
+                return (value < 0m) != (rate < 0m) ? -MaxCoinValue : MaxCoinValue;
+            return Math.Clamp(value * rate, -MaxCoinValue, MaxCoinValue);
         }
     }
 
@@ -1036,13 +1094,13 @@ namespace BTCPayServer.Services.Invoices
             {
                 Currency = Currency,
                 Gross = Value,
-                Net = Value - PaymentMethodFee
+                Net = Math.Max(0.0m, Value - PaymentMethodFee)
             };
             InvoicePaidAmount = new Amounts()
             {
                 Currency = InvoiceCurrency,
-                Gross = PaidAmount.Gross * Rate,
-                Net = PaidAmount.Net * Rate
+                Gross = PaymentPrompt.ToInvoiceCurrency(PaidAmount.Gross, Rate),
+                Net = PaymentPrompt.ToInvoiceCurrency(PaidAmount.Net, Rate)
             };
         }
     }

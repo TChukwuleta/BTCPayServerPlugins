@@ -1,12 +1,11 @@
-@inject BTCPayServer.Services.BTCPayServerEnvironment Env
 @model BTCPayServer.Controllers.ShowLightningNodeInfoViewModel
 @{
     Layout = null;
-    ViewData["Title"] = $"{Model.StoreName} – {StringLocalizer["{0} Lightning Node", Model.CryptoCode]}";
+    ViewData.SetTitle($"{Model.StoreName} – {StringLocalizer["{0} Lightning Node", Model.CryptoCode]}");
     ViewData["StoreBranding"] = Model.StoreBranding;
 }
 <!DOCTYPE html>
-<html lang="en" @(Env.IsDeveloping ? " data-devenv" : "")>
+<html use-translations asp-devenv>
 <head>
     <partial name="LayoutHead"/>
     <link href="~/main/qrcode.css" rel="stylesheet" asp-append-version="true"/>

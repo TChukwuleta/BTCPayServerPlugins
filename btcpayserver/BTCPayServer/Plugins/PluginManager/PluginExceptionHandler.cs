@@ -1,0 +1,47 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
+using BTCPayServer.Logging;
+using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace BTCPayServer.Plugins
+{
+    public class PluginExceptionHandler(IHostApplicationLifetime applicationLifetime, Logs logs)
+        : IExceptionHandler
+    {
+        public ValueTask<bool> TryHandleAsync(HttpContext httpContext, Exception exception, CancellationToken cancellationToken)
+        {
+            if (!GetDisablePluginIfCrash(httpContext) ||
+                !PluginManager.IsExceptionByPlugin(exception, out var plugin) ||
+                plugin.Instance.SystemPlugin)
+                return ValueTask.FromResult(false);
+            logs.Configuration.LogError(exception, $"Unhandled exception caused by plugin '{plugin.Assembly.GetName().Name}', disabling it and restarting...");
+
+            if (Debugger.IsAttached)
+            {
+                logs.Configuration.LogWarning("Debugger attached detected, so we didn't disable the plugin and do not restart the server");
+                return ValueTask.FromResult(false);
+            }
+            PluginManager.DisablePlugin(plugin, exception, PluginLifecyclePhase.RuntimeRequest);
+            _ = Task.Delay(3000).ContinueWith((t) => applicationLifetime.StopApplication());
+            // Returning true here means we will see Error 500 error message.
+            // Returning false means that the user will see a stacktrace.
+            return ValueTask.FromResult(false);
+        }
+
+        public static bool GetDisablePluginIfCrash(HttpContext httpContext)
+        {
+            return httpContext.Items.TryGetValue("DisablePluginIfCrash", out object renderingDashboard) ||
+                            renderingDashboard is not true;
+        }
+        public static void SetDisablePluginIfCrash(HttpContext httpContext)
+        {
+            httpContext.Items.TryAdd("DisablePluginIfCrash", true);
+        }
+    }
+}

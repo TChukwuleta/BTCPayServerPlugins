@@ -8,8 +8,11 @@ using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Client;
 using BTCPayServer.Data;
+using BTCPayServer.Payments;
+using BTCPayServer.Payouts;
 using BTCPayServer.Services;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -49,20 +52,45 @@ namespace BTCPayServer.Security.Greenfield
             if (!Context.Request.HttpContext.GetAPIKey(out var apiKey) || string.IsNullOrEmpty(apiKey))
                 return AuthenticateResult.NoResult();
 
-            var key = await apiKeyRepository.GetKey(apiKey, true);
-            if (key is null)
+            var key = await apiKeyRepository.GetKey(new APIKeyRepository.Selector.ByApiKey(apiKey), true);
+            if (key is null || key.ExpiresAt is { } expiresAt && DateTimeOffset.UtcNow >= expiresAt)
                 return Fail($"ApiKey authentication failed: Unknown API Key");
             var loggingContext = new UserService.CanLoginContext(key.User, baseUrl: Request.GetRequestBaseUrl());
             if (!await userService.CanLogin(loggingContext))
                 return Fail($"ApiKey authentication failed: {loggingContext.Failures[0].Text.Value}");
 
+            var blob = key.GetBlob();
+            if (!APIKeyPathPolicy.TryParse(blob?.PathPolicy, out var pathPolicy, out _))
+                return Fail("The API key path policy denies this request.");
+            if (pathPolicy is not null && !AllowsRequest(pathPolicy))
+                return Fail("The API key path policy denies this request.");
             var claims = new List<Claim> { new (identityOptions.CurrentValue.ClaimsIdentity.UserIdClaimType, key.UserId) };
+            claims.Add(new Claim(GreenfieldConstants.ClaimTypes.APIKeyId, key.Id));
             claims.AddRange((await userManager.GetRolesAsync(key.User)).Select(s => new Claim(identityOptions.CurrentValue.ClaimsIdentity.RoleClaimType, s)));
-            claims.AddRange(Permission.ToPermissions(key.GetBlob()?.Permissions ?? Array.Empty<string>()).Select(permission =>
+            claims.AddRange(Permission.ToPermissions(blob?.Permissions ?? Array.Empty<string>()).Select(permission =>
                 new Claim(GreenfieldConstants.ClaimTypes.Permission, permission.ToString())));
             return AuthenticateResult.Success(new AuthenticationTicket(
                 new ClaimsPrincipal(new ClaimsIdentity(claims, GreenfieldConstants.AuthenticationType)),
                 GreenfieldConstants.AuthenticationType));
+        }
+
+        private bool AllowsRequest(APIKeyPathPolicy policy)
+        {
+            if (Context.GetEndpoint()?.Metadata.GetMetadata<LegacyRouteAttribute>() is not null || !policy.Allows(Request))
+                return false;
+
+            if (!Request.Path.StartsWithSegments("/api/v1"))
+                return true;
+
+            // Invoice activation and payout processors both use "paymentMethod".
+            var values = Request.RouteValues;
+            var method = values["paymentMethod"] as string;
+            var payment = values["paymentMethodId"] as string ?? (values["invoiceId"] is not null ? method : null);
+            if (payment is not null)
+                return payment.Equals(PaymentMethodId.TryParse(payment)?.ToString(), StringComparison.OrdinalIgnoreCase);
+
+            var payout = values["payoutMethodId"] as string ?? method;
+            return payout is null || payout.Equals(PayoutMethodId.TryParse(payout)?.ToString(), StringComparison.OrdinalIgnoreCase);
         }
 
         AuthenticateResult Fail(string reason)

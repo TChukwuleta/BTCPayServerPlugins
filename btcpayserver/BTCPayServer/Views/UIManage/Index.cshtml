@@ -1,15 +1,12 @@
-@using BTCPayServer.Abstractions.Contracts
-@inject IFileService FileService
 @model IndexViewModel
 @{
     ViewData.SetLayoutModel(new LayoutModel("Account", StringLocalizer["Update your account"])
         .SetCategory(nameof(ManageNavPages)));
-    var canUpload = await FileService.IsAvailable();
 }
 
 <form method="post" enctype="multipart/form-data">
     <div class="sticky-header">
-        <h2>@ViewData["Title"]</h2>
+        <vc:title-header />
 		<button id="page-primary" text-translate="true" type="submit" class="btn btn-primary">Save</button>
     </div>
     <partial name="_StatusMessage" />
@@ -21,7 +18,7 @@
         <div class="form-group">
             <div class="d-flex align-items-center justify-content-between gap-3">
                 <label asp-for="Email" class="form-label"></label>
-                @if (Model.RequiresEmailConfirmation)
+                @if (Model.RequiresEmailConfirmation && !Model.EmailConfirmed)
                 {
                     <button asp-action="SendVerificationEmail" class="d-inline-flex align-items-center gap-1 btn btn-link p-0">
                         <vc:icon symbol="actions-email" />
@@ -40,33 +37,49 @@
             <span asp-validation-for="Email" class="text-danger"></span>
         </div>
         <div class="form-group">
+            <label asp-for="CurrentPassword" class="form-label"></label>
+            <input asp-for="CurrentPassword" class="form-control" autocomplete="current-password" />
+            <div class="form-text" text-translate="true">Required only when changing your email address.</div>
+            <span asp-validation-for="CurrentPassword" class="text-danger"></span>
+        </div>
+        <div class="form-group">
             <label asp-for="Name" class="form-label"></label>
             <input asp-for="Name" class="form-control" />
             <span asp-validation-for="Name" class="text-danger"></span>
         </div>
-        @if (canUpload)
-        {
-            <div class="form-group">
-                <div class="d-flex align-items-center justify-content-between gap-2">
-                    <label asp-for="ImageFile" class="form-label"></label>
-                    @if (!string.IsNullOrEmpty(Model.ImageUrl))
-                    {
-                        <button type="submit" class="btn btn-link p-0 text-danger" name="RemoveImageFile" value="true">
-                            <vc:icon symbol="cross" />
-                            <span text-translate="true">Remove</span>
-                        </button>
-                    }
-                </div>
-                <div class="d-flex align-items-center gap-3">
-                    <input asp-for="ImageFile" type="file" class="form-control flex-grow">
-                    @if (!string.IsNullOrEmpty(Model.ImageUrl))
-                    {
-                        <img src="@Model.ImageUrl" alt="@StringLocalizer["Profile Picture"]" class="profile-picture"/>
-                    }
-                </div>
-                <span asp-validation-for="ImageFile" class="text-danger"></span>
+        <div class="form-group">
+            <label asp-for="LangTranslation" class="form-label"></label>
+            <select asp-for="LangTranslation" asp-items="Model.LangTranslations" class="form-select w-auto"></select>
+            <div class="form-text" text-translate="true">Your personal language for the BTCPay administration UI.</div>
+            <span asp-validation-for="LangTranslation" class="text-danger"></span>
+        </div>
+        <div class="form-group">
+            <div class="d-flex align-items-center justify-content-between gap-2">
+                <label asp-for="ImageFile" class="form-label"></label>
+                @if (!string.IsNullOrEmpty(Model.ImageUrl))
+                {
+                    <button type="submit" class="btn btn-link p-0 text-danger" name="RemoveImageFile" value="true">
+                        <vc:icon symbol="cross" />
+                        <span text-translate="true">Remove</span>
+                    </button>
+                }
             </div>
-        }
+            <div class="d-flex align-items-center gap-3">
+                <input asp-for="ImageFile" type="file" class="form-control flex-grow">
+                @if (!string.IsNullOrEmpty(Model.ImageUrl))
+                {
+                    <img src="@Model.ImageUrl" alt="@StringLocalizer["Profile Picture"]" class="profile-picture"/>
+                }
+            </div>
+            <span asp-validation-for="ImageFile" class="text-danger"></span>
+        </div>
+        <div class="form-group">
+            <div class="form-check">
+                <input asp-for="AllowGreenfieldBasicAuth" class="form-check-input" />
+                <label asp-for="AllowGreenfieldBasicAuth" class="form-check-label"></label>
+            </div>
+            <small class="text-muted" text-translate="true">Basic authentication is less secure than API keys. New users can use it for five minutes to create an API key without enabling this setting.</small>
+        </div>
         <h3 class="mt-5 mb-4" text-translate="true">Delete Account</h3>
         <div id="danger-zone">
             <a id="delete-user" asp-action="DeleteUserPost" class="btn btn-outline-danger mb-5" data-confirm-input="@StringLocalizer["Delete"]" data-bs-toggle="modal" data-bs-target="#ConfirmModal" text-translate="true">Delete Account</a>

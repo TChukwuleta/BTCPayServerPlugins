@@ -6,9 +6,11 @@ using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Client;
 using BTCPayServer.Configuration;
 using BTCPayServer.Data;
+using BTCPayServer.Filters;
 using BTCPayServer.Models.StoreViewModels;
 using BTCPayServer.Plugins.Emails.Services;
 using BTCPayServer.Plugins.Monetization;
+using BTCPayServer.Plugins.Translations;
 using BTCPayServer.Plugins.Wallets;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Apps;
@@ -17,6 +19,7 @@ using BTCPayServer.Services.Labels;
 using BTCPayServer.Services.Rates;
 using BTCPayServer.Services.Stores;
 using BTCPayServer.Services.Wallets;
+using BTCPayServer.Storage.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Identity;
@@ -29,6 +32,7 @@ using StoreData = BTCPayServer.Data.StoreData;
 namespace BTCPayServer.Controllers;
 
 [Route("stores")]
+[DisableableUI]
 [Authorize(Policy = Policies.CanViewStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
 public partial class UIStoresController : Controller
 {
@@ -41,12 +45,12 @@ public partial class UIStoresController : Controller
         BTCPayNetworkProvider networkProvider,
         RateFetcher rateFactory,
         ExplorerClientProvider explorerProvider,
-        LanguageService langService,
+        LocalizerService localizer,
         PaymentMethodHandlerDictionary paymentMethodHandlerDictionary,
         PoliciesSettings policiesSettings,
         IAuthorizationService authorizationService,
         AppService appService,
-        IFileService fileService,
+        FileService fileService,
         IDataProtectionProvider dataProtector,
         IOptions<LightningNetworkOptions> lightningNetworkOptions,
         IOptions<ExternalServicesOptions> externalServiceOptions,
@@ -62,12 +66,13 @@ public partial class UIStoresController : Controller
         EventAggregator eventAggregator,
         LightningHistogramService lnHistogramService,
         LightningClientFactoryService lightningClientFactory,
-        StoreLabelRepository storeLabelRepository)
+        StoreLabelRepository storeLabelRepository,
+        PrettyNameProvider prettyName)
     {
         _rateFactory = rateFactory;
         _storeRepo = storeRepo;
         _userManager = userManager;
-        _langService = langService;
+        _localizer = localizer;
         _walletProvider = walletProvider;
         _handlers = paymentMethodHandlerDictionary;
         _policiesSettings = policiesSettings;
@@ -94,6 +99,7 @@ public partial class UIStoresController : Controller
         _lightningClientFactory = lightningClientFactory;
         StringLocalizer = stringLocalizer;
         _storeLabelRepository = storeLabelRepository;
+        _prettyName = prettyName;
     }
 
     private readonly BTCPayServerOptions _btcpayServerOptions;
@@ -105,13 +111,13 @@ public partial class UIStoresController : Controller
     private readonly RateFetcher _rateFactory;
     private readonly CurrencyNameTable _currencyNameTable;
     private readonly ExplorerClientProvider _explorerProvider;
-    private readonly LanguageService _langService;
+    private readonly LocalizerService _localizer;
     private readonly PaymentMethodHandlerDictionary _handlers;
     private readonly DefaultRulesCollection _defaultRules;
     private readonly PoliciesSettings _policiesSettings;
     private readonly IAuthorizationService _authorizationService;
     private readonly AppService _appService;
-    private readonly IFileService _fileService;
+    private readonly FileService _fileService;
     private readonly IOptions<ExternalServicesOptions> _externalServiceOptions;
     private readonly EmailSenderFactory _emailSenderFactory;
     private readonly WalletFileParsers _onChainWalletParsers;
@@ -125,6 +131,7 @@ public partial class UIStoresController : Controller
     private readonly LightningHistogramService _lnHistogramService;
     private readonly LightningClientFactoryService _lightningClientFactory;
     private readonly StoreLabelRepository _storeLabelRepository;
+    private readonly PrettyNameProvider _prettyName;
 
     public IStringLocalizer StringLocalizer { get; }
 
@@ -185,6 +192,7 @@ public partial class UIStoresController : Controller
 
     public StoreData CurrentStore => HttpContext.GetStoreData();
 
+    [NonAction]
     public PaymentMethodOptionViewModel.Format[] GetEnabledPaymentMethodChoices(StoreData storeData)
     {
         var enabled = storeData.GetEnabledPaymentIds();
@@ -193,7 +201,7 @@ public partial class UIStoresController : Controller
             .Select(o =>
                 new PaymentMethodOptionViewModel.Format()
                 {
-                    Name = o.ToString(),
+                    Name = _prettyName.PrettyName(o),
                     Value = o.ToString(),
                     PaymentId = o
                 }).ToArray();

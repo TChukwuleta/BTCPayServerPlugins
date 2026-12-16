@@ -58,6 +58,8 @@ public class LabelService
                 continue;
             if (!transactionInfo.LabelColors.TryGetValue(tag.Type, out var color))
                 continue;
+            if (color is not { Length: 7 } || !ColorPalette.IsValid(color))
+                color = ColorPalette.Default.DeterministicColor(tag.Type);
             var model = new TransactionTagModel
             {
                 Text = tag.Type,
@@ -82,10 +84,6 @@ public class LabelService
                 model.Link = _linkGenerator.PayoutLink(transactionInfo.WalletId.ToString(), null,
                     PayoutState.Completed, req.Scheme, req.Host, req.PathBase);
             }
-            else if (tag.Type == WalletObjectData.Types.Payjoin)
-            {
-                model.Tooltip = "This UTXO was part of a PayJoin transaction.";
-            }
             else if (tag.Type == WalletObjectData.Types.Invoice)
             {
                 model.Tooltip = $"Received through an invoice {tag.Id}";
@@ -102,7 +100,12 @@ public class LabelService
             }
             else if (tag.Type == WalletObjectData.Types.CPFP)
             {
-                var txs = ((tag.LinkData?["outpoints"] as JArray)?.Select(e => OutPoint.Parse(e.ToString()).Hash) ?? []).ToHashSet();
+                var txs = new HashSet<uint256>();
+                foreach (var value in (tag.LinkData?["outpoints"] as JArray) ?? [])
+                {
+                    if (OutPoint.TryParse(value.ToString(), out var outpoint) && outpoint is not null)
+                        txs.Add(outpoint.Hash);
+                }
                 var txsStr = string.Join(", ", txs);
                 model.Tooltip = $"This is transaction is paying for fee for the following transactions: {txsStr}";
                 model.Link = "#";
@@ -118,44 +121,38 @@ public class LabelService
                 model.Tooltip = $"Received through an app {tag.Id}";
                 model.Link = _linkGenerator.AppLink(tag.Id, req.Scheme, req.Host, req.PathBase);
             }
-            else if (tag.Type == WalletObjectData.Types.PayjoinExposed)
-            {
-
-                if (tag.Id.Length != 0)
-                {
-                    model.Tooltip = $"This UTXO was exposed through a PayJoin proposal for an invoice ({tag.Id})";
-                    model.Link = _linkGenerator.InvoiceLink(tag.Id, req.Scheme, req.Host, req.PathBase);
-                }
-                else
-                {
-                    model.Tooltip = $"This UTXO was exposed through a PayJoin proposal";
-                }
-            }
             else if (tag.Type == WalletObjectData.Types.PullPayment)
             {
                 model.Tooltip = $"Received through a pull payment {tag.Id}";
                 model.Link = _linkGenerator.PullPaymentLink(tag.Id, req.Scheme, req.Host, req.PathBase);
-            }
-            else if (tag.Type == WalletObjectData.Types.Payjoin)
-            {
-                model.Tooltip = $"This UTXO was part of a PayJoin transaction.";
             }
             else
             {
                 model.Tooltip = tag.Data?.TryGetValue("tooltip", StringComparison.InvariantCultureIgnoreCase, out var tooltip) is true ? tooltip.ToString() : tag.Id;
                 if (tag.Data?.TryGetValue("link", StringComparison.InvariantCultureIgnoreCase, out var link) is true)
                 {
-                    model.Link = link.ToString();
+                    var value = link.ToString();
+                    if (value == "#" ||
+                        (Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+                         uri.Scheme is "http" or "https"))
+                    {
+                        model.Link = value;
+                    }
                 }
             }
         }
         foreach (var label in transactionInfo.LabelColors)
+        {
+            var color = label.Value;
+            if (color is not { Length: 7 } || !ColorPalette.IsValid(color))
+                color = ColorPalette.Default.DeterministicColor(label.Key);
             models.TryAdd(label.Key, new TransactionTagModel
             {
                 Text = label.Key,
-                Color = label.Value,
-                TextColor = ColorPalette.Default.TextColor(label.Value)
+                Color = color,
+                TextColor = ColorPalette.Default.TextColor(color)
             });
+        }
         return models.Values.OrderBy(v => v.Text);
     }
 }

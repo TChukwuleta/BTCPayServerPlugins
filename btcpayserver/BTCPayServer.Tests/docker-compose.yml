@@ -26,9 +26,7 @@ services:
       TEST_CUSTOMERLIGHTNINGD: "type=clightning;server=unix://etc/customer_lightningd_datadir/lightning-rpc"
       TEST_MERCHANTLND: "http://merchant_lnd:8080/"
       TESTS_INCONTAINER: "true"
-      TESTS_SSHCONNECTION: "root@sshd:22"
-      TESTS_SSHPASSWORD: ""
-      TESTS_SSHKEYFILE: ""
+      PLAYWRIGHT_HEADLESS: "true"
       TESTS_SOCKSENDPOINT: "tor:9050"
     expose:
       - "80"
@@ -41,7 +39,6 @@ services:
       custom:
         ipv4_address: 172.23.0.18
     volumes:
-      - "sshd_datadir:/root/.ssh"
       - "customer_lightningd_datadir:/etc/customer_lightningd_datadir"
       - "merchant_lightningd_datadir:/etc/merchant_lightningd_datadir"
 
@@ -56,23 +53,11 @@ services:
       - merchant_lightningd
       - customer_lnd
       - merchant_lnd
-      - sshd
       - tor
       - mailpit
 
-  sshd:
-    build:
-        context: .
-        dockerfile: sshd.Dockerfile
-    ports:
-        - "21622:22"
-    expose:
-        - 22
-    volumes:
-        - "sshd_datadir:/root/.ssh"
-
   devlnd:
-    image: btcpayserver/bitcoin:31.0
+    image: btcpayserver/bitcoin:32.1
     environment:
       BITCOIN_NETWORK: regtest
       BITCOIN_WALLETDIR: "/data/wallets"
@@ -92,18 +77,18 @@ services:
     image: axllent/mailpit:v1.27
     ports:
       # Web UI
-      - "34218:8025"
+      - "127.0.0.1:34218:8025"
       # SMTP
-      - "34219:1025"
+      - "127.0.0.1:34219:1025"
     environment:
       MP_SMTP_AUTH_ACCEPT_ANY: 1
       MP_SMTP_AUTH_ALLOW_INSECURE: 1
 
   nbxplorer:
-    image: nicolasdorier/nbxplorer:2.6.5
+    image: nicolasdorier/nbxplorer:2.6.27
     restart: unless-stopped
     ports:
-      - "32838:32838"
+      - "127.0.0.1:32838:32838"
     expose:
       - "32838"
     environment:
@@ -125,9 +110,10 @@ services:
 
   bitcoind:
     restart: unless-stopped
-    image: btcpayserver/bitcoin:31.0
+    image: btcpayserver/bitcoin:32.1
     environment:
       BITCOIN_NETWORK: regtest
+      BITCOIN_RPCUSERS: lnd
       BITCOIN_WALLETDIR: "/data/wallets"
       BITCOIN_EXTRA_ARGS: |-
         rpcuser=ceiwHEbqWI83
@@ -144,8 +130,8 @@ services:
         minrelaytxfee=0.00001000
         unsafesqlitesync=1
     ports:
-      - "43782:43782"
-      - "39388:39388"
+      - "127.0.0.1:43782:43782"
+      - "127.0.0.1:39388:39388"
     expose:
       - "43782" # RPC
       - "39388" # P2P
@@ -155,7 +141,7 @@ services:
       - "bitcoin_datadir:/data"
 
   customer_lightningd:
-    image: btcpayserver/lightning:v26.06.1
+    image: btcpayserver/lightning:v26.12
     stop_signal: SIGKILL
     restart: unless-stopped
     environment:
@@ -172,8 +158,8 @@ services:
         dev-fast-gossip
         dev-bitcoind-poll=1
     ports:
-      - "30992:9835" # api port
-      - "30892:9735" # server port
+      - "127.0.0.1:30992:9835" # api port
+      - "127.0.0.1:30892:9735" # server port
     expose:
       - "9735" # server port
       - "9835" # api port
@@ -184,7 +170,7 @@ services:
       - bitcoind
 
   merchant_lightningd:
-    image: btcpayserver/lightning:v26.06.1
+    image: btcpayserver/lightning:v26.12
     stop_signal: SIGKILL
     restart: unless-stopped
     environment:
@@ -201,8 +187,8 @@ services:
         dev-fast-gossip
         dev-bitcoind-poll=1
     ports:
-      - "30993:9835" # api port
-      - "30893:9735" # server port
+      - "127.0.0.1:30993:9835" # api port
+      - "127.0.0.1:30893:9735" # server port
     expose:
       - "9735" # server port
       - "9835" # api port
@@ -214,10 +200,11 @@ services:
 
   postgres:
     image: postgres:18.1
+    shm_size: 256mb
     environment:
         POSTGRES_HOST_AUTH_METHOD: trust
     ports:
-      - "39372:5432"
+      - "127.0.0.1:39372:5432"
     command: ["-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
     expose:
       - "5432"
@@ -225,21 +212,21 @@ services:
       - "postgres_test_datadir:/var/lib/postgresql"
 
   merchant_lnd:
-    image: btcpayserver/lnd:v0.21.0-beta
+    image: btcpayserver/lnd:v0.21.8-beta
     restart: unless-stopped
     environment:
       LND_CHAIN: "btc"
       LND_ENVIRONMENT: "regtest"
       LND_EXPLORERURL: "http://nbxplorer:32838/"
       LND_REST_LISTEN_HOST: http://merchant_lnd:8080
+      RPCUSER_FILE: /deps/.bitcoin/RPCUsers/lnd
       LND_EXTRA_ARGS: |
         restlisten=merchant_lnd:8080
         rpclisten=127.0.0.1:10008
         rpclisten=merchant_lnd:10009
         bitcoin.node=bitcoind
         bitcoind.rpchost=bitcoind:43782
-        bitcoind.rpcuser=ceiwHEbqWI83
-        bitcoind.rpcpass=DwubwWsoo3
+        bitcoind.rpcuser=lnd
         bitcoind.zmqpubrawblock=tcp://bitcoind:28332
         bitcoind.zmqpubrawtx=tcp://bitcoind:28333
         externalip=merchant_lnd:9735
@@ -249,9 +236,9 @@ services:
         trickledelay=1000
         no-rest-tls=1
     ports:
-      - "35531:8080"
-      - "53280:10009"
-      - "30894:9735"
+      - "127.0.0.1:35531:8080"
+      - "127.0.0.1:53280:10009"
+      - "127.0.0.1:30894:9735"
     expose:
       - "8080"
       - "9735"
@@ -263,21 +250,21 @@ services:
       - bitcoind
 
   customer_lnd:
-    image: btcpayserver/lnd:v0.21.0-beta
+    image: btcpayserver/lnd:v0.21.8-beta
     restart: unless-stopped
     environment:
       LND_CHAIN: "btc"
       LND_ENVIRONMENT: "regtest"
       LND_EXPLORERURL: "http://nbxplorer:32838/"
       LND_REST_LISTEN_HOST: http://customer_lnd:8080
+      RPCUSER_FILE: /deps/.bitcoin/RPCUsers/lnd
       LND_EXTRA_ARGS: |
         restlisten=customer_lnd:8080
         rpclisten=127.0.0.1:10008
         rpclisten=customer_lnd:10009
         bitcoin.node=bitcoind
         bitcoind.rpchost=bitcoind:43782
-        bitcoind.rpcuser=ceiwHEbqWI83
-        bitcoind.rpcpass=DwubwWsoo3
+        bitcoind.rpcuser=lnd
         bitcoind.zmqpubrawblock=tcp://bitcoind:28332
         bitcoind.zmqpubrawtx=tcp://bitcoind:28333
         externalip=customer_lnd:9735
@@ -287,8 +274,8 @@ services:
         trickledelay=1000
         no-rest-tls=1
     ports:
-      - "35532:8080"
-      - "30895:9735"
+      - "127.0.0.1:35532:8080"
+      - "127.0.0.1:30895:9735"
     expose:
       - "8080"
       - "9735"
@@ -301,20 +288,16 @@ services:
 
   tor:
     restart: unless-stopped
-    image: btcpayserver/tor:0.4.6.5
+    image: btcpayserver/tor:0.4.9.15
     container_name: tor
     environment:
         TOR_PASSWORD: btcpayserver
-    ports:
-        - "9050:9050" # SOCKS
-        - "9051:9051" # Tor Control
     volumes:
         - "tor_datadir:/home/tor/.tor"
         - "torrcdir:/usr/local/etc/tor"
         - "tor_servicesdir:/var/lib/tor/hidden_services"
 
 volumes:
-    sshd_datadir:
     bitcoin_datadir:
     elementsd_liquid_datadir:
     customer_lightningd_datadir:

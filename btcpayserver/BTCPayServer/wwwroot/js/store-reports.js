@@ -1,8 +1,14 @@
-let app, searchBtnApp, origData;
+let app, origData;
+// Field names come from invoice metadata too, so the sort state of a field is kept
+// under a prefixed key. A bare __ob__ would collide with the key Vue adds to observed objects.
+const fieldViewKey = name => `field:${name}`;
+srv.fieldView = function (name) {
+    return this.fieldViews[fieldViewKey(name)];
+};
 srv.sortBy = function (field, event) {
     for (let key in this.fieldViews) {
-        if (this.fieldViews.hasOwnProperty(key)) {
-            const sortedField = field === key;
+        if (Object.prototype.hasOwnProperty.call(this.fieldViews, key)) {
+            const sortedField = fieldViewKey(field) === key;
             const fieldView = this.fieldViews[key];
 
             if (sortedField && (fieldView.sortBy === "" || fieldView.sortBy === "desc")) {
@@ -31,10 +37,10 @@ srv.sortBy = function (field, event) {
 srv.applySort = function () {
     let fieldIndex, fieldView;
     for (let key in this.fieldViews) {
-        if (this.fieldViews.hasOwnProperty(key)) {
+        if (Object.prototype.hasOwnProperty.call(this.fieldViews, key)) {
             fieldView = this.fieldViews[key];
             if (fieldView.sortBy !== "") {
-                fieldIndex = this.result.fields.findIndex((a) => a.name === key);
+                fieldIndex = this.result.fields.findIndex((a) => fieldViewKey(a.name) === key);
                 break;
             }
             fieldView = null;
@@ -42,13 +48,15 @@ srv.applySort = function () {
     }
     if (!fieldView)
         return;
-    const sortType = fieldView.sortBy === "desc" ? 1 : -1;
+    const sortType = fieldView.sortBy === "desc" ? -1 : 1;
+    const isAmount = this.result.fields[fieldIndex].type === "amount";
     srv.result.data.sort(function (a, b) {
         const aVal = a[fieldIndex];
         const bVal = b[fieldIndex];
         if (aVal === bVal) return 0;
         if (aVal === null) return 1 * sortType;
         if (bVal === null) return -1 * sortType;
+        if (isAmount) return new Decimal(aVal.v).comparedTo(bVal.v) * sortType;
         if (aVal > bVal) return 1 * sortType;
         return -1 * sortType;
     });
@@ -59,21 +67,22 @@ srv.dataUpdated = function () {
     this.applySort();
 };
 srv.updateFieldViews = function () {
-    this.fieldViews = this.fieldViews || {};
+    // Keyed by field name, which can be any invoice metadata key, so it has no prototype
+    this.fieldViews = this.fieldViews || Object.create(null);
 
     // First we remove the fieldViews that doesn't apply anymore
     for (let key in this.fieldViews) {
-        if (this.fieldViews.hasOwnProperty(key)) {
-            if (!this.result.fields.find(i => i.name === key))
+        if (Object.prototype.hasOwnProperty.call(this.fieldViews, key)) {
+            if (!this.result.fields.find(i => fieldViewKey(i.name) === key))
                 delete this.fieldViews[key];
         }
     }
 
     // Then we add those that are missing
     for (let i = 0; i < this.result.fields.length; i++) {
-        const field = this.result.fields[i];
-        if (!this.fieldViews.hasOwnProperty(field.name)) {
-            this.fieldViews[field.name] =
+        const key = fieldViewKey(this.result.fields[i].name);
+        if (!Object.prototype.hasOwnProperty.call(this.fieldViews, key)) {
+            this.fieldViews[key] =
                 {
                     sortBy: "",
                     sortByTitle: ""
@@ -82,61 +91,21 @@ srv.updateFieldViews = function () {
     }
 };
 document.addEventListener("DOMContentLoaded", () => {
-    delegate("click", "#searchBtn", function () {
-        fetchStoreReports();
-    })
-    delegate("input", ".flatdtpicker", function () {
-        // We don't use vue to bind dates, because VueJS break the flatpickr as soon as binding occurs.
-        let to = document.getElementById("toDate").value
-        let from = document.getElementById("fromDate").value
-
-        if (!to || !from)
-            return;
-
-        from = moment(from).unix();
-        to = moment(to).endOf('day').unix();
-
-        srv.request.timePeriod.from = from;
-        srv.request.timePeriod.to = to;
-    });
-
     delegate("click", "[data-action='exportCSV']", downloadCSV);
-
-    delegate("click", ".available-view", function (e) {
-        e.preventDefault();
-        const {view} = e.target.dataset;
-        document.querySelectorAll(".available-view").forEach($el => $el.classList.remove("active"));
-        e.target.classList.add("active");
-        srv.request.viewName = view;
-        fetchStoreReports(true)
-    });
-
-    let to = new Date();
-    let from = new Date(to.getTime() - 1000 * 60 * 60 * 24 * 30);
-    var urlParams = new URLSearchParams(new URL(window.location).search);
-    if (urlParams.has("from")) {
-        from = new Date(parseInt(urlParams.get("from")) * 1000);
+    srv.result = srv.result || {fields: [], data: [], charts: []};
+    srv.dataUpdated();
+    modifyFields(srv.result.fields, srv.result.data, 'datetime', a => a ? moment(a).format() : a);
+    srv.charts = [];
+    for (let i = 0; i < srv.result.charts.length; i++) {
+        const chart = srv.result.charts[i];
+        const table = createTable(chart, srv.result.fields.map(f => f.name), srv.result.data);
+        table.name = chart.name;
+        srv.charts.push(table);
     }
-    if (urlParams.has("to")) {
-        to = new Date(parseInt(urlParams.get("to")) * 1000);
-    }
-    srv.request = srv.request || {};
-    srv.request.timePeriod = srv.request.timePeriod || {};
-    srv.request.timePeriod.to = moment(to).unix();
-    srv.request.viewName = srv.request.viewName || "Invoices";
-    srv.request.timePeriod.from = moment(from).unix();
-    srv.request.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    srv.result = {fields: [], values: []};
-    searchBtnApp = new Vue({
-        el: '#searchGroup',
-        data() {
-            return { loading: false, error: "" };
-        },
-    });
     app = new Vue({
         el: '#app',
         data() {
-            return {srv, loading: false};
+            return {srv};
         },
         methods: {
             hasChartData(chart) {
@@ -148,14 +117,14 @@ document.addEventListener("DOMContentLoaded", () => {
                 return shorten && title.endsWith(' Amount') ? 'Amount' : title;
             },
             displayValue,
-            displayDate
+            displayDate,
+            httpUrl,
+            stateBadgeClass
         }
     });
-    updateUIDateRange();
-    fetchStoreReports();
 });
 
-const dtFormatter = new Intl.DateTimeFormat('default', {dateStyle: 'short', timeStyle: 'short'});
+const dtFormatter = getDateFormatter();
 
 function displayDate(val) {
     if (!val) {
@@ -169,9 +138,23 @@ function displayValue(val) {
     return val && typeof val === "object" && typeof val.d === "number" ? new Decimal(val.v).toFixed(val.d) : val;
 }
 
-function updateUIDateRange() {
-    document.getElementById("toDate")._flatpickr.setDate(moment.unix(srv.request.timePeriod.to).toDate());
-    document.getElementById("fromDate")._flatpickr.setDate(moment.unix(srv.request.timePeriod.from).toDate());
+// Url fields can hold any text from invoice metadata, so only http and https URLs become links
+function httpUrl(val) {
+    try {
+        const url = new URL(val);
+        return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+// Only invoice and payout states add a badge class, other values get a plain badge
+const stateBadges = ["new", "pending", "processing", "settled", "invalid", "expired", "unusual",
+    "awaitingapproval", "awaitingpayment", "inprogress", "completed", "cancelled"];
+
+function stateBadgeClass(val) {
+    const state = val.toLowerCase();
+    return stateBadges.includes(state) ? `badge-${state}` : null;
 }
 
 // This function modify all the fields of a given type
@@ -189,6 +172,9 @@ function modifyFields(fields, data, type, action) {
     }
 }
 
+// Text a spreadsheet would run as a formula, but not numbers such as negative amounts
+const csvFormulaPattern = /^(?![+-]?\d+(\.\d+)?$)([\t\r\n]|\s*[=+\-@＝＋－＠])/;
+
 function downloadCSV() {
     if (!origData) return;
     const data = clone(origData);
@@ -196,72 +182,9 @@ function downloadCSV() {
     // Convert ISO8601 dates to YYYY-MM-DD HH:mm:ss so the CSV easily integrate with Excel
     modifyFields(srv.result.fields, data, 'amount', displayValue)
     modifyFields(srv.result.fields, data, 'datetime', v => v ? moment(v).format('YYYY-MM-DD HH:mm:ss') : v);
-    const csv = Papa.unparse({fields: srv.result.fields.map(f => f.name), data});
+    const csv = Papa.unparse({fields: srv.result.fields.map(f => f.name), data}, {escapeFormulae: csvFormulaPattern});
     const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
     saveAs(blob, "export.csv");
-}
-
-let fetchPromise = null;
-var abortFetching = new AbortController()
-
-function setLoading(val)
-{
-    searchBtnApp.loading = val;
-    app.loading = val;
-}
-async function fetchStoreReports(abort) {
-    if (abort)
-    {
-        abortFetching.abort();
-    }
-    if (fetchPromise) {
-        await fetchPromise;
-    }
-    abortFetching = new AbortController();
-    fetchPromise = (async () => {
-        setLoading(true);
-        searchBtnApp.error = "";
-        try {
-            const result = await fetch(window.location, {
-                method: 'POST',
-                headers: {
-                    'Accept': 'application/json',
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify(srv.request),
-                signal: abortFetching.signal
-            });
-
-            srv.result = await result.json();
-            srv.dataUpdated();
-            setLoading(false);
-
-            // Dates from API are UTC, convert them to local time
-            modifyFields(srv.result.fields, srv.result.data, 'datetime', a => a ? moment(a).format() : a);
-            var urlParams = new URLSearchParams(new URL(window.location).search);
-            urlParams.set("viewName", srv.request.viewName);
-            urlParams.set("from", srv.request.timePeriod.from);
-            urlParams.set("to", srv.request.timePeriod.to);
-            history.replaceState(null, null, "?" + urlParams.toString());
-            updateUIDateRange();
-
-            srv.charts = [];
-            for (let i = 0; i < srv.result.charts.length; i++) {
-                const chart = srv.result.charts[i];
-                const table = createTable(chart, srv.result.fields.map(f => f.name), srv.result.data);
-                table.name = chart.name;
-                srv.charts.push(table);
-            }
-
-            app.srv = srv;
-        } catch (e) {
-            setLoading(false);
-            if (e.name !== 'AbortError') {
-                searchBtnApp.error = e.message;
-            }
-        }
-    })();
-    await fetchPromise;
 }
 
 function getInvoiceUrl(value) {

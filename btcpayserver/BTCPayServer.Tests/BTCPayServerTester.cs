@@ -22,6 +22,7 @@ using BTCPayServer.Services.Rates;
 using BTCPayServer.Services.Stores;
 using BTCPayServer.Tests.Logging;
 using BTCPayServer.Tests.Mocks;
+using Fido2NetLib;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
@@ -38,17 +39,31 @@ using NBXplorer;
 
 namespace BTCPayServer.Tests
 {
-    public class BTCPayServerTester : IDisposable
+    public class BTCPayServerTester : IDisposable, IAsyncDisposable
     {
         internal readonly string _Directory;
         public ILoggerProvider LoggerProvider { get; }
         public bool? BindAllInterfaces { get; set; }
         ILog TestLogs;
+        readonly CancellationToken _lifetimeToken;
+        readonly CancellationTokenRegistration _cancellationRegistration;
+        readonly TaskCompletionSource _disposeCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int _disposed;
+
         public BTCPayServerTester(ILog testLogs, ILoggerProvider loggerProvider, string scope)
+            : this(testLogs, loggerProvider, scope, CancellationToken.None)
+        {
+        }
+
+        public BTCPayServerTester(ILog testLogs, ILoggerProvider loggerProvider, string scope,
+            CancellationToken cancellationToken)
         {
             this.LoggerProvider = loggerProvider;
             this.TestLogs = testLogs;
             this._Directory = scope ?? throw new ArgumentNullException(nameof(scope));
+            _lifetimeToken = cancellationToken;
+            _cancellationRegistration = cancellationToken.Register(static state =>
+                _ = ((BTCPayServerTester)state).DisposeCoreAsync(true), this);
         }
 
         public Uri NBXplorerUri
@@ -105,8 +120,14 @@ namespace BTCPayServer.Tests
         public bool UseLightning { get; set; }
         public bool CheatMode { get; set; } = true;
         public bool DisableRegistration { get; set; } = false;
+        public bool DisableUI { get; set; }
+        public bool DisableSSRFProtection { get; set; }
+        public string SSRFExceptions { get; set; }
+        public string PluginDir { get; set; }
+        public Action<IServiceCollection> ConfigureServices { get; set; }
         public async Task StartAsync()
         {
+            _lifetimeToken.ThrowIfCancellationRequested();
             if (_Host is not null)
                 return;
             if (!Directory.Exists(_Directory))
@@ -162,13 +183,17 @@ namespace BTCPayServer.Tests
             config.AppendLine($"socksendpoint={SocksEndpoint}");
             config.AppendLine($"debuglog=debug.log");
             config.AppendLine($"nocsp={NoCSP.ToString().ToLowerInvariant()}");
-
-            if (!string.IsNullOrEmpty(SSHPassword) && string.IsNullOrEmpty(SSHKeyFile))
-                config.AppendLine($"sshpassword={SSHPassword}");
-            if (!string.IsNullOrEmpty(SSHKeyFile))
-                config.AppendLine($"sshkeyfile={SSHKeyFile}");
-            if (!string.IsNullOrEmpty(SSHConnection))
-                config.AppendLine($"sshconnection={SSHConnection}");
+            config.AppendLine($"disableui={DisableUI.ToString().ToLowerInvariant()}");
+            config.AppendLine($"disablessrfprotection={DisableSSRFProtection.ToString().ToLowerInvariant()}");
+            if (!string.IsNullOrEmpty(SSRFExceptions))
+                config.AppendLine($"ssrfexceptions={SSRFExceptions}");
+            if (!string.IsNullOrEmpty(PluginDir))
+                config.AppendLine($"plugindir={PluginDir}");
+            if (btcpayHostExecutable is not null)
+            {
+                config.AppendLine($"btcpayhostexecutable={btcpayHostExecutable}");
+                config.AppendLine("btcpayhostenabled=true");
+            }
 
             if (!String.IsNullOrEmpty(Postgres))
                 config.AppendLine($"postgres=" + Postgres);
@@ -176,7 +201,7 @@ namespace BTCPayServer.Tests
             if (!string.IsNullOrEmpty(ExplorerPostgres))
                 config.AppendLine($"explorer.postgres=" + ExplorerPostgres);
             var confPath = Path.Combine(chainDirectory, "settings.config");
-            await File.WriteAllTextAsync(confPath, config.ToString());
+            await File.WriteAllTextAsync(confPath, config.ToString(), _lifetimeToken);
 
             ServerUri = new Uri("http://" + HostName + ":" + Port + "/");
             ServerUriWithIP = new Uri("http://127.0.0.1:" + Port + "/");
@@ -189,6 +214,7 @@ namespace BTCPayServer.Tests
 #if DEBUG
             confBuilder.AddJsonFile("appsettings.dev.json", true, false);
 #endif
+
             if (LoadPluginsInDefaultAssemblyContext)
                 confBuilder.AddInMemoryCollection([new("TEST_RUNNER_ENABLED", "true")]);
             var conf = confBuilder.Build();
@@ -233,6 +259,8 @@ namespace BTCPayServer.Tests
                         .UseStartup<Startup>()
                         .ConfigureServices(services =>
                         {
+                            // Keep test hosts independent of FIDO Metadata Service availability and rate limits.
+                            services.RemoveAll<IMetadataService>();
                             if (RuntimeCompilation)
                                 services.AddMvcCore().AddRazorRuntimeCompilation();
 
@@ -243,11 +271,17 @@ namespace BTCPayServer.Tests
                             }).AddControllersAsServices();
                             services.TryAddSingleton<IFeeProviderFactory>(
                                 new BTCPayServer.Services.Fees.FixedFeeProvider(new FeeRate(100L, 1)));
+                            ConfigureServices?.Invoke(services);
                         });
                 })
                 .UseEnvironment(HostEnvironment)
                 .Build();
-            await _Host.StartWithTasksAsync();
+            if (_lifetimeToken.IsCancellationRequested)
+            {
+                Interlocked.Exchange(ref _Host, null)?.Dispose();
+                _lifetimeToken.ThrowIfCancellationRequested();
+            }
+            await _Host.StartWithTasksAsync(_lifetimeToken);
 
             var urls = _Host.GetServerFeatures<IServerAddressesFeature>().Addresses;
             foreach (var url in urls)
@@ -313,7 +347,20 @@ namespace BTCPayServer.Tests
             await WaitSiteIsOperational();
             TestLogs.LogInformation("Site is now operational");
         }
+
+        public async Task RestartAsync()
+        {
+            var host = Interlocked.Exchange(ref _Host, null);
+            if (host is not null)
+            {
+                await host.ForceStop();
+                host.Dispose();
+            }
+            await StartAsync();
+        }
         MockRateProvider coinAverageMock;
+        public string btcpayHostExecutable;
+
         private async Task WaitSiteIsOperational()
         {
             // Opportunistic call to wake up view compilation in debug mode, we don't need to await.
@@ -381,9 +428,6 @@ namespace BTCPayServer.Tests
 
         public IServiceProvider ServiceProvider => _Host.Services;
 
-        public string SSHPassword { get; internal set; }
-        public string SSHKeyFile { get; internal set; }
-        public string SSHConnection { get; set; }
         public bool NoCSP { get; set; }
         public string HostEnvironment { get; set; } = Environments.Development;
         public bool RuntimeCompilation { get; set; }
@@ -428,13 +472,69 @@ namespace BTCPayServer.Tests
 
         public void Dispose()
         {
-            if (_Host != null)
+            DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cancellationRegistration.Dispose();
+            _ = DisposeCoreAsync(false);
+            await _disposeCompletion.Task.ConfigureAwait(false);
+        }
+
+        async Task DisposeCoreAsync(bool abort)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+            try
             {
-                var app = _Host.Services.GetService<IHostApplicationLifetime>();
-                app.StopApplication();
-                _Host.WaitForShutdown();
-                _Host.Dispose();
+                var host = Interlocked.Exchange(ref _Host, null);
+                if (host is null)
+                {
+                    _disposeCompletion.TrySetResult();
+                    return;
+                }
+
+                if (abort)
+                {
+                    TestLogs.LogInformation("Aborting BTCPay Server test host...");
+                    try
+                    {
+                        await host.ForceStop();
+                    }
+                    catch (Exception ex)
+                    {
+                        TestLogs.LogInformation($"BTCPay Server test host abort failed: {ex.Message}");
+                    }
+                    finally
+                    {
+                        host.Dispose();
+                    }
+                }
+                else
+                {
+
+                    try
+                    {
+                        await host.ForceStop();
+                        TestLogs.LogInformation("BTCPay Server test host stopped");
+                    }
+                    catch (Exception ex)
+                    {
+                        TestLogs.LogInformation($"BTCPay Server test host did not stop. ({ex.Message})");
+                    }
+                    finally
+                    {
+                        host.Dispose();
+                    }
+                }
             }
+            catch (Exception ex)
+            {
+                _disposeCompletion.TrySetException(ex);
+                return;
+            }
+            _disposeCompletion.TrySetResult();
         }
 
         public void ChangeRate(string pair, BidAsk bidAsk)

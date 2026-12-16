@@ -1,49 +1,21 @@
 # Agent Instructions
 
-## Creating Migrations
+Read the human-facing [maintainer handbook](docs/maintainers/README.md) before changing repository behavior or process. `SECURITY.md` remains the canonical security policy.
 
-* Run `dotnet ef migrations add <migration-name>` to generate the migration.
-* Copy the attributes from the generated `.Designer.cs` file to the `.cs` migration file.
-* Remove the generated `.Designer.cs` file.
-* Remove the `Down()` method.
-* Do not use `migrationBuilder.IsNpgsql()`; assume PostgreSQL is used.
-* If a migration cannot be generated through `dotnet ef migrations`, add a migration file prefixed by date in the `Migrations` folder, for example `20260525115757_passkey.cs`, and use `migrationBuilder.Sql` to run raw SQL.
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). For fixes to already reported vulnerabilities, open pull requests in `btcpayserver/btcpayserver` by default unless a maintainer requests private review. Keep private advisory discussions out of public pull requests.
 
-## Updating `Changelog.md`
+Read [GLOSSARY.md](GLOSSARY.md) for domain terminology. Use its canonical terms when discussing or changing domain behavior.
 
-When asked to update or review the changelog, focus on user-visible changes and keep entries concise.
+When running tests, always set `PLAYWRIGHT_HEADLESS=true` so Playwright cannot open browser windows.
 
-### Release Range
+Agent workflow overlays live in project skills:
 
-* Compare against the previous release tag, for example `v2.3.9..master` when preparing `2.4.0`.
-* If the changelog branch contains changelog-only commits on top of `master`, compare against `master` to avoid including those commits in the review.
-* Check whether the previous release tag is on the same ancestry path. If not, identify the practical post-release bump commit and compare from there as needed.
+- `.agents/skills/bem-conventions/SKILL.md`
+- `.agents/skills/btcpayserver-migrations/SKILL.md`
+- `.agents/skills/btcpayserver-changelog/SKILL.md`
+- `.agents/skills/btcpayserver-pr-descriptions/SKILL.md`
+- `.agents/skills/btcpayserver-configuration/SKILL.md`
+- `.agents/skills/playwright-test-patterns/SKILL.md`
+- `.agents/skills/razor-localization/SKILL.md`
 
-### What To Include
-
-* Include features, fixes, improvements, regressions, deprecations, removals, and security-relevant behavior changes that users, admins, plugin authors, API users, or integrators may care about.
-* Include UI fixes when they affect real usage, even if the code change is small.
-* Include permission, authentication, wallet, checkout, Point of Sale, subscription, rate provider, plugin compatibility, and API behavior changes when they affect users or integrators.
-* Include removals and deprecations under `Miscellaneous` unless they fit better under another existing section.
-
-### What To Skip
-
-* Skip purely internal refactors, file moves, test-only changes, warning fixes, dependency bumps for tests, and CI/tooling changes unless they affect users or release operators.
-* Skip very technical route/controller/view-model reshuffling unless it changes public behavior or public API usage.
-* Skip duplicate commits already covered by a previous patch release section.
-
-### Style
-
-* Use short bullet points under sections such as `New features`, `Fixes`, `Improvements`, and `Miscellaneous`.
-* Prefer imperative phrasing: `Add`, `Fix`, `Allow`, `Improve`, `Remove`, `Deprecate`.
-* Keep capitalization consistent with existing entries.
-* Use product terminology consistently, for example `Point of Sale`, `Pull Payments`, `Pull Requests`, `Invoices`, `Apps`, `Keypad Point of Sale`, and `Greenfield API`.
-* Wrap code identifiers and permissions in backticks, for example `` `CanSendStoreEmail` ``.
-* Include PR or issue numbers when available, for example `(#7379)` or `(#7383 #7386)`.
-* Include the contributor handle at the end when known, for example `@NicolasDorier`.
-
-### Verification
-
-* Review the final diff with `git diff -- Changelog.md`.
-* Run `git diff --check -- Changelog.md` to catch whitespace issues.
-* Verify authorship for added entries with `git show --no-patch --format='%h %an <%ae> %s' <commit>` when attribution is not obvious.
+Load the relevant skill for its advertised task. Skills add agent execution and verification details; project conventions belong in the maintainer handbook.

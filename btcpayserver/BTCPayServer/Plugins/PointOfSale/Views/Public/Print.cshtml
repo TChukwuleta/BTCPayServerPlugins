@@ -1,6 +1,7 @@
 @using BTCPayServer.Client.Models
 @using BTCPayServer.Payments
 @using BTCPayServer.Payments.Lightning
+@using BTCPayServer.Payments.LNURLPay
 @using BTCPayServer.Plugins.PointOfSale.Models
 @using BTCPayServer.Services
 @using BTCPayServer.Services.Invoices
@@ -29,8 +30,8 @@
 @if (supported is null)
 {
     <div class="alert alert-warning text-center sticky-top mb-0 rounded-0" role="alert">
-        LNURL is not enabled on your store, which this print feature relies on.
-        <a asp-controller="UIStores" asp-action="LightningSettings" asp-route-cryptoCode="BTC"  asp-route-storeId="@store.Id" class="alert-link p-0">
+        <span text-translate="true">LNURL is not enabled on your store, which this print feature relies on.</span>
+        <a asp-controller="UIStores" asp-action="LightningSettings" asp-route-cryptoCode="BTC"  asp-route-storeId="@store.Id" class="alert-link p-0" text-translate="true">
             Enable LNURL
         </a>
     </div>
@@ -39,11 +40,11 @@ else
 {
     <div class="alert alert-info alert-dismissible d-flex align-items-center justify-content-center sticky-top mb-0 rounded-0 d-print-none fade show" role="alert">
         <button type="button" class="btn btn-info me-4 border border-light" onclick="window.print()">
-            <vc:icon symbol="pos-print" />&nbsp;Print
+            <vc:icon symbol="pos-print" />&nbsp;@StringLocalizer["Print"]
         </button>
-        This view is intended for printing only —
+        @StringLocalizer["This view is intended for printing only"] —
 
-        <a asp-route-viewType="static" class="alert-link">Regular version</a>
+        <a asp-route-viewType="static" class="alert-link" text-translate="true">Regular version</a>
     </div>
 }
 <div id="PosPrint" class="public-page-wrap">
@@ -51,7 +52,7 @@ else
     <partial name="_StoreHeader" model="(string.IsNullOrEmpty(Model.Title) ? Model.StoreName : Model.Title, Model.StoreBranding)" />
     @if (!string.IsNullOrEmpty(Model.Description))
     {
-        <div class="lead text-center">@Safe.Raw(Model.Description)</div>
+        <div class="lead text-center">@Safe.RawRichText(Model.Description)</div>
     }
     <main>
         @if (supported is not null)
@@ -85,7 +86,7 @@ else
                                     @switch (item.PriceType)
                                     {
                                         case AppItemPriceType.Topup:
-                                            <span>Any amount</span>
+                                            <span text-translate="true">Any amount</span>
                                             break;
                                         case AppItemPriceType.Minimum:
                                             <span>@formatted minimum</span>
@@ -113,7 +114,7 @@ else
                             </div>
                             @if (!string.IsNullOrWhiteSpace(item.Description))
                             {
-                                <p class="card-text">@Safe.Raw(item.Description)</p>
+                                <p class="card-text">@Safe.RawRichText(item.Description)</p>
                             }
                         </div>
                         @if (item.Inventory is null or > 0)
@@ -128,7 +129,7 @@ else
                                 }, Context.Request.Scheme, Context.Request.Host.ToString())!);
                                 var lnUrl = LNURL.EncodeUri(lnurlEndpoint, "payRequest", supported.UseBech32Scheme);
                                 <a href="@lnUrl" rel="noreferrer noopener" class="card-img-bottom">
-                                    <vc:qr-code data="@lnUrl.ToString().ToUpperInvariant()" />
+                                    <vc:qr-code data="@LNURLPayPaymentLinkExtension.FormatPaymentLinkForQRCode(lnUrl.ToString(), supported.UseBech32Scheme)" />
                                 </a>
                             }
                         }

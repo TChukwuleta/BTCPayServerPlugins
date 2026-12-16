@@ -97,6 +97,7 @@ namespace BTCPayServer.Services.Apps
         public bool ShowCategories { get; set; }
         public bool EnableTips { get; set; }
         public string FormId { get; set; }
+        public const int MaxButtonTextLength = 30;
         public const string BUTTON_TEXT_DEF = "Buy for {0}";
         public string ButtonText { get; set; } = BUTTON_TEXT_DEF;
         public const string CUSTOM_BUTTON_TEXT_DEF = "Pay";
@@ -105,7 +106,6 @@ namespace BTCPayServer.Services.Apps
         public string CustomTipText { get; set; } = CUSTOM_TIP_TEXT_DEF;
         public static readonly int[] CUSTOM_TIP_PERCENTAGES_DEF = { 15, 18, 20 };
         public int[] CustomTipPercentages { get; set; } = CUSTOM_TIP_PERCENTAGES_DEF;
-        public string HtmlLang { get; set; }
         public string HtmlMetaTags{ get; set; }
         public string Description { get; set; }
         public string NotificationUrl { get; set; }

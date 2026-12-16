@@ -1,22 +1,21 @@
 @using System.Timers
-@using BTCPayServer.Abstractions.Extensions
+@using BTCPayServer.Abstractions
 @using BTCPayServer.Blazor
 @using BTCPayServer.Client
 @using BTCPayServer.Data
 @using BTCPayServer.Security
 @using Microsoft.AspNetCore.Authorization
 @using Microsoft.AspNetCore.Components.Authorization
-@using Microsoft.AspNetCore.Http
 @using Microsoft.AspNetCore.Identity
 @using Microsoft.AspNetCore.Mvc
 @using Microsoft.AspNetCore.Routing
 @using Microsoft.Extensions.Localization
 @inject AuthenticationStateProvider AuthenticationStateProvider
 @inject IAuthorizationService AuthorizationService
+@inject CircuitUserRevalidator CircuitUserRevalidator
 @inject UserManager<ApplicationUser> UserManager
 @inject UserLoginCodeService UserLoginCodeService
 @inject LinkGenerator LinkGenerator
-@inject IHttpContextAccessor HttpContextAccessor
 @inject IStringLocalizer StringLocalizer
 @implements IDisposable
 
@@ -36,6 +35,8 @@
 @code {
     [Parameter]
     public string RedirectUrl { get; set; }
+    [Parameter]
+    public string BaseUrl { get; set; }
 
     [Parameter]
     public int Size { get; set; } = 256;
@@ -48,22 +49,19 @@
     private static readonly double Seconds = UserLoginCodeService.ExpirationTime.TotalSeconds;
     private double _seconds = Seconds;
     private string _data;
-    private ApplicationUser _user;
     private Timer _timer;
 
-    protected override async Task OnParametersSetAsync()
+    protected override Task OnParametersSetAsync() => RegenerateCode();
+
+    private async Task<string> GenerateCode()
     {
         var auth = await AuthenticationStateProvider.GetAuthenticationStateAsync();
-        var userId = auth.User.Identity?.IsAuthenticated is true
-            ? auth.User.GetIdOrNull()
-            : null;
-        if (userId is null) return;
-        var loggedInUser = await UserManager.FindByIdAsync(ImpersonatedUserId ?? userId);
-        if (loggedInUser is null) return;
+        if (await CircuitUserRevalidator.Revalidate(auth.User) is not { } signedInUser) return null;
+        var loggedInUser = ImpersonatedUserId is null ? signedInUser : await UserManager.FindByIdAsync(ImpersonatedUserId);
+        if (loggedInUser is null) return null;
         if (await AuthorizationService.AuthorizeAsync(auth.User, loggedInUser.Id, [new PolicyRequirement(ImpersonationPlugin.CanImpersonateUser)]) is not { Succeeded: true })
-            return;
-        _user = loggedInUser;
-        GenerateCodeAndStartTimer();
+            return null;
+        return UserLoginCodeService.Generate(signedInUser, loggedInUser);
     }
 
     public void Dispose()
@@ -71,10 +69,8 @@
         _timer?.Dispose();
     }
 
-    private void GenerateCodeAndStartTimer()
+    private void StartTimer()
     {
-        var loginCode = UserLoginCodeService.Generate(_user.Id);
-        _data = GetData(loginCode);
         _seconds = Seconds;
         _timer?.Dispose();
         _timer = new Timer(1000);
@@ -85,17 +81,35 @@
     private void CountDownTimer(object source, ElapsedEventArgs e)
     {
         if (_seconds > 0)
+        {
             _seconds -= 1;
+            InvokeAsync(StateHasChanged);
+            return;
+        }
+        ((Timer)source).Enabled = false;
+        InvokeAsync(RegenerateCode);
+    }
+
+    private async Task RegenerateCode()
+    {
+        var code = await GenerateCode();
+        if (code is null)
+        {
+            _data = null;
+            _timer?.Dispose();
+            _timer = null;
+        }
         else
-            GenerateCodeAndStartTimer();
-        InvokeAsync(StateHasChanged);
+        {
+            _data = GetData(code);
+            StartTimer();
+        }
+        StateHasChanged();
     }
 
     private string GetData(string loginCode)
     {
-        var req = HttpContextAccessor.HttpContext?.Request;
-        if (req == null) return "";
-        return LinkGenerator.LoginCodeLink(loginCode, RedirectUrl, req.GetRequestBaseUrl());
+        return LinkGenerator.LoginCodeLink(loginCode, RedirectUrl, RequestBaseUrl.FromUrl(BaseUrl));
     }
 
     private double Percent => Math.Round(_seconds / Seconds * 100);

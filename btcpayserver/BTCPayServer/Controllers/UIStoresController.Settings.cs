@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
@@ -11,6 +12,7 @@ using BTCPayServer.Data;
 using BTCPayServer.Models.StoreViewModels;
 using BTCPayServer.Payments;
 using BTCPayServer.Payments.Lightning;
+using BTCPayServer.Plugins.Translations;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Rendering;
@@ -31,6 +33,7 @@ public partial class UIStoresController
             Id = store.Id,
             StoreName = store.StoreName,
             StoreWebsite = store.StoreWebsite,
+            StorefrontLanguage = storeBlob.StorefrontLanguage,
             LogoUrl = await _uriResolver.Resolve(Request.GetAbsoluteRootUri(), storeBlob.LogoUrl),
             CssUrl = await _uriResolver.Resolve(Request.GetAbsoluteRootUri(), storeBlob.CssUrl),
             BrandColor = storeBlob.BrandColor,
@@ -48,9 +51,16 @@ public partial class UIStoresController
             ShowRecommendedFee = storeBlob.ShowRecommendedFee,
             RecommendedFeeBlockTarget = storeBlob.RecommendedFeeBlockTarget
         };
-
-        return View(vm);
+        return await GeneralSettingsView(vm);
     }
+
+    private async Task<IActionResult> GeneralSettingsView(GeneralSettingsViewModel model)
+    {
+        model.StorefrontLanguages = await _localizer.GetTranslationsSelectList();
+        model.StorefrontLanguages.Insert(0, new SelectListItem(StringLocalizer["Default"].Value, ""));
+        return View(nameof(GeneralSettings), model);
+    }
+
 
     [HttpPost("{storeId}/settings")]
     [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
@@ -92,10 +102,20 @@ public partial class UIStoresController
         if (!string.IsNullOrEmpty(model.BrandColor) && !ColorPalette.IsValid(model.BrandColor))
         {
             ModelState.AddModelError(nameof(model.BrandColor), StringLocalizer["The brand color needs to be a valid hex color code"]);
-            return View(model);
+            return await GeneralSettingsView(model);
         }
         blob.BrandColor = model.BrandColor;
         blob.ApplyBrandColorToBackend = model.ApplyBrandColorToBackend && !string.IsNullOrEmpty(model.BrandColor);
+
+        var storeLanguage = string.IsNullOrEmpty(model.StorefrontLanguage) ? null : model.StorefrontLanguage;
+        if(storeLanguage is not null && !LocalizerService.IsInstalledTranslation(storeLanguage, await _localizer.GetTranslations()))
+        {
+            ModelState.AddModelError(nameof(model.StorefrontLanguage), StringLocalizer["The selected language is not installed on this server."]);
+        }
+        else
+        {
+            blob.StorefrontLanguage = storeLanguage;
+        }
 
         var userId = GetUserId();
         if (userId is null)
@@ -159,7 +179,7 @@ public partial class UIStoresController
             needUpdate = true;
         }
         if (!ModelState.IsValid)
-            return View(model);
+            return await GeneralSettingsView(model);
 
         if (CurrentStore.SetStoreBlob(blob))
         {
@@ -239,23 +259,24 @@ public partial class UIStoresController
 
         vm.CelebratePayment = storeBlob.CelebratePayment;
         vm.PlaySoundOnPayment = storeBlob.PlaySoundOnPayment;
+        vm.NfcEnabled = storeBlob.NfcEnabled;
         vm.OnChainWithLnInvoiceFallback = storeBlob.OnChainWithLnInvoiceFallback;
         vm.ShowPayInWalletButton = storeBlob.ShowPayInWalletButton;
         vm.ShowStoreHeader = storeBlob.ShowStoreHeader;
         vm.LightningAmountInSatoshi = storeBlob.LightningAmountInSatoshi;
         vm.LazyPaymentMethods = storeBlob.LazyPaymentMethods;
+        vm.AllowZeroAmountInvoices = storeBlob.AllowZeroAmountInvoices;
         vm.RedirectAutomatically = storeBlob.RedirectAutomatically;
         vm.PaymentSoundUrl = storeBlob.PaymentSoundUrl is null
             ? string.Concat(Request.GetAbsoluteRootUri().ToString(), "checkout/payment.mp3")
             : await _uriResolver.Resolve(Request.GetAbsoluteRootUri(), storeBlob.PaymentSoundUrl);
         vm.HtmlTitle = storeBlob.HtmlTitle;
-        vm.SupportUrl = storeBlob.StoreSupportUrl;
+        vm.SupportUrl = storeBlob.StoreSupportUrl?.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase) is true
+            ? storeBlob.StoreSupportUrl["mailto:".Length..] : storeBlob.StoreSupportUrl;
         vm.CheckoutText = storeBlob.CheckoutText;
         vm.DisplayExpirationTimer = (int)storeBlob.DisplayExpirationTimer.TotalMinutes;
         vm.ReceiptOptions = CheckoutAppearanceViewModel.ReceiptOptionsViewModel.Create(storeBlob.ReceiptOptions);
-        vm.AutoDetectLanguage = storeBlob.AutoDetectLanguage;
-        vm.SetLanguages(_langService, storeBlob.DefaultLang);
-
+        vm.PublicInvoiceExpiration = storeBlob.PublicInvoiceExpiration is { } expiration ? (int)expiration.TotalDays : null;
         return View(vm);
     }
 
@@ -272,7 +293,6 @@ public partial class UIStoresController
             CurrentStore.SetDefaultPaymentId(defaultPaymentMethodId);
         }
         SetCryptoCurrencies(model, CurrentStore);
-        model.SetLanguages(_langService, model.DefaultLang);
         model.PaymentMethodCriteria ??= new List<PaymentMethodCriteriaViewModel>();
         for (var index = 0; index < model.PaymentMethodCriteria.Count; index++)
         {
@@ -331,6 +351,16 @@ public partial class UIStoresController
             needUpdate = true;
         }
 
+        var supportUrl = model.SupportUrl?.Trim();
+        if (string.IsNullOrEmpty(supportUrl))
+            blob.StoreSupportUrl = null;
+        else if (supportUrl.IsValidEmail())
+            blob.StoreSupportUrl = $"mailto:{supportUrl}";
+        else if (Uri.TryCreate(supportUrl, UriKind.Absolute, out var supportUri) && supportUri.Scheme is "http" or "https")
+            blob.StoreSupportUrl = supportUrl;
+        else
+            ModelState.AddModelError(nameof(model.SupportUrl), "Support URL is not a valid url");
+
         if (!ModelState.IsValid)
         {
             return View(model);
@@ -376,17 +406,17 @@ public partial class UIStoresController
         blob.ShowStoreHeader = model.ShowStoreHeader;
         blob.CelebratePayment = model.CelebratePayment;
         blob.PlaySoundOnPayment = model.PlaySoundOnPayment;
+        blob.NfcEnabled = model.NfcEnabled;
         blob.OnChainWithLnInvoiceFallback = model.OnChainWithLnInvoiceFallback;
         blob.LightningAmountInSatoshi = model.LightningAmountInSatoshi;
         blob.LazyPaymentMethods = model.LazyPaymentMethods;
+        blob.AllowZeroAmountInvoices = model.AllowZeroAmountInvoices;
         blob.RedirectAutomatically = model.RedirectAutomatically;
         blob.ReceiptOptions = model.ReceiptOptions.ToDTO();
+        blob.PublicInvoiceExpiration = model.PublicInvoiceExpiration is { } days ? TimeSpan.FromDays(days) : null;
         blob.HtmlTitle = string.IsNullOrWhiteSpace(model.HtmlTitle) ? null : model.HtmlTitle;
-        blob.StoreSupportUrl = string.IsNullOrWhiteSpace(model.SupportUrl) ? null : model.SupportUrl.IsValidEmail() ? $"mailto:{model.SupportUrl}" : model.SupportUrl;
         blob.CheckoutText = string.IsNullOrWhiteSpace(model.CheckoutText) ? null : model.CheckoutText;
         blob.DisplayExpirationTimer = TimeSpan.FromMinutes(model.DisplayExpirationTimer);
-        blob.AutoDetectLanguage = model.AutoDetectLanguage;
-        blob.DefaultLang = model.DefaultLang;
         if (CurrentStore.SetStoreBlob(blob))
         {
             needUpdate = true;

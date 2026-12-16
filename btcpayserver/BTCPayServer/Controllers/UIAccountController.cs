@@ -39,11 +39,14 @@ using NicolasDorier.RateLimits;
 namespace BTCPayServer.Controllers
 {
     [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    [DisableableUI]
     public class UIAccountController(
         UserLoginCodeService userLoginCodeService,
         UserManager<ApplicationUser> userManager,
         RoleManager<IdentityRole> roleManager,
         SignInManager<ApplicationUser> signInManager,
+        IClaimsTransformation claimsTransformation,
+        IAuthorizationService authorizationService,
         PoliciesSettings policiesSettings,
         SettingsRepository settingsRepository,
         Configuration.BTCPayServerOptions options,
@@ -56,7 +59,8 @@ namespace BTCPayServer.Controllers
         IStringLocalizer stringLocalizer,
         ViewLocalizer viewLocalizer,
         UserService userService,
-        Logs logs)
+        Logs logs,
+        BTCPayServerSecurityStampValidator.SecurityStampInvalidator securityStampInvalidator)
         : Controller
     {
         readonly ILogger _logger = logs.PayServer;
@@ -76,27 +80,26 @@ namespace BTCPayServer.Controllers
         [HttpGet("/cheat/permissions")]
         [HttpGet("/cheat/permissions/stores/{storeId}")]
         [CheatModeRoute]
-        public async Task<IActionResult> CheatPermissions([FromServices] IAuthorizationService authorizationService,
-            [FromServices] PermissionService permissionService, string storeId = null)
+        public async Task<IActionResult> CheatPermissions([FromServices] PermissionService permissionService, string storeId = null)
         {
             var vm = new CheatPermissionsViewModel();
             vm.StoreId = storeId;
-            var results = new System.Collections.Generic.List<(string, Task<AuthorizationResult>)>();
+            var results = new List<(string, AuthorizationResult)>();
+            // Authorization handlers update HttpContext.Items, which is not thread-safe.
             foreach (var p in permissionService.Definitions.Values)
             {
-                results.Add((p.Policy, authorizationService.AuthorizeAsync(User, storeId, new PolicyRequirement(p.Policy))));
-                results.Add((p.Policy + ":", authorizationService.AuthorizeAsync(User, storeId, new PolicyRequirement(p.Policy, requireUnscoped: true))));
+                results.Add((p.Policy, await authorizationService.AuthorizeAsync(User, storeId, new PolicyRequirement(p.Policy))));
+                results.Add((p.Policy + ":", await authorizationService.AuthorizeAsync(User, storeId, new PolicyRequirement(p.Policy, requireUnscoped: true))));
             }
 
-            await Task.WhenAll(results.Select(r => r.Item2));
             results = results.OrderBy(r => r.Item1).ToList();
-            vm.Permissions = results.Select(r => (r.Item1, r.Item2.Result)).ToArray();
+            vm.Permissions = results.ToArray();
             return View(vm);
         }
 
         [HttpGet("/login")]
         [AllowAnonymous]
-        public async Task<IActionResult> Login(string returnUrl = null, string email = null, string loginCode = null)
+        public async Task<IActionResult> Login(string returnUrl = null, string email = null)
         {
             var allowRedirect =
                 (email is null && User.Identity?.IsAuthenticated is true) ||
@@ -113,20 +116,54 @@ namespace BTCPayServer.Controllers
                 SetInsecureFlags();
             }
 
-            var vm = new LoginViewModel { Email = email, LoginCode = loginCode };
-            if (loginCode != null)
+            ViewData["ReturnUrl"] = returnUrl;
+            return View(new LoginViewModel { Email = email });
+        }
+
+        [HttpGet("/login/code")]
+        [AllowAnonymous]
+        public IActionResult LoginCode(string returnUrl = null)
+        {
+            ViewData["ReturnUrl"] = returnUrl;
+            return View();
+        }
+
+        [HttpPost("/login/code")]
+        [AllowAnonymous]
+        [ValidateAntiForgeryToken]
+        [RateLimitsFilter(ZoneLimits.Login, Scope = RateLimitsScope.RemoteAddress)]
+        public async Task<IActionResult> LoginCode([FromForm] string loginCode, string returnUrl = null)
+        {
+            if (User.Identity?.IsAuthenticated is true)
+                return RedirectToLocal(returnUrl);
+            if (!CanLoginOrRegister())
+                return RedirectToAction(nameof(Login));
+
+            // The in-app camera posts the complete QR URL, while a browser posts just the fragment's code.
+            if (Uri.TryCreate(loginCode, UriKind.Absolute, out var uri))
             {
-                returnUrl = ParseLoginCodeUrl(vm, returnUrl);
-                ViewData["ReturnUrl"] = returnUrl;
-                var userId = userLoginCodeService.Verify(loginCode, false);
-                vm.Email = (await userManager.FindByIdAsync(userId ?? ""))?.Email;
-                return View("LoginWithLoginCode", vm);
+                Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(uri.Fragment.TrimStart('#')).TryGetValue("loginCode", out var code);
+                loginCode = code;
+                if (string.IsNullOrEmpty(returnUrl) &&
+                    Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(uri.Query).TryGetValue("returnUrl", out var url))
+                    returnUrl = url;
             }
-            else
+
+            var grant = userLoginCodeService.Redeem(loginCode);
+            var user = await GetLoginCodeUser(grant);
+            ModelState.Clear();
+            ViewData["ReturnUrl"] = returnUrl;
+            if (user is null)
             {
-                ViewData["ReturnUrl"] = returnUrl;
-                return View(nameof(Login), vm);
+                ModelState.AddModelError(string.Empty, StringLocalizer["Invalid login attempt."]);
+                return View(nameof(Login), new LoginViewModel());
             }
+
+            return View("LoginWithLoginCode", new LoginViewModel
+            {
+                Email = user.Email,
+                LoginCode = userLoginCodeService.BeginConfirmation(grant, HttpContext.Session)
+            });
         }
 
         private UserService.CanLoginContext CreateLoginContext(ApplicationUser user)
@@ -158,7 +195,8 @@ namespace BTCPayServer.Controllers
             if (model.Method == "Passkey" && model.PasskeyResponse is not null && GetAssertionOptions("PASSKEY") is {} assertionOptions)
             {
                  var passKeyResult = await fido2Service.CompleteLogin(null, model.PasskeyResponse, assertionOptions, true);
-                if (passKeyResult is Fido2Service.LoginResult.Success { User: { } u })
+                if (passKeyResult is Fido2Service.LoginResult.Success { UserId: { } passkeyUserId } &&
+                    await userManager.FindByIdAsync(passkeyUserId) is { } u)
                 {
                     user = u;
                     ModelState.Remove(nameof(model.Email));
@@ -177,18 +215,17 @@ namespace BTCPayServer.Controllers
             if (model.Method == "Password")
             {
                 user = await userManager.FindByEmailAsync(model.Email ?? "");
-                success = user is not null && await userManager.CheckPasswordAsync(user, model.Password ?? "");
-                if (!success && user is not null && !user.IsDisabledTemporarily)
-                    await userManager.AccessFailedAsync(user);
+                success = user is not null &&
+                          (await signInManager.CheckPasswordSignInAsync(user, model.Password ?? "", true)).Succeeded;
             }
 
             if (model.Method == "LoginCode" && model.LoginCode is not null)
             {
-                session.ReturnUrl = ParseLoginCodeUrl(model, session.ReturnUrl);
+                if (User.Identity?.IsAuthenticated is true)
+                    return RedirectToLocal(returnUrl);
                 session.ExpiresUtc = DateTimeOffset.UtcNow.AddDays(1.0);
 
-                var userId = userLoginCodeService.Verify(model.LoginCode);
-                user = await userManager.FindByIdAsync(userId ?? "");
+                user = await GetLoginCodeUser(userLoginCodeService.Confirm(model.LoginCode, HttpContext.Session));
                 if (user is not null)
                 {
                     success = true;
@@ -196,7 +233,7 @@ namespace BTCPayServer.Controllers
                 }
             }
 
-            if (user?.IsDisabledTemporarily is true)
+            if (user is not null && await userManager.IsLockedOutAsync(user))
                 return LockoutView(user);
 
             var errorMessage = StringLocalizer["Invalid login attempt."].Value;
@@ -228,26 +265,24 @@ namespace BTCPayServer.Controllers
             return View(model);
         }
 
-        private string ParseLoginCodeUrl(LoginViewModel model, string returnUrl)
+        private async Task<ApplicationUser> GetLoginCodeUser(UserLoginCodeService.Grant grant)
         {
-            // loginCode might be url: https://btcpay.example.com/login/code?loginCode=***&returnUrl=***
-            // if that's the case, we need to extract the loginCode and the returnUrl from the query string.
-            if (Uri.TryCreate(model.LoginCode, UriKind.Absolute, out var uri))
-            {
-                var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(uri.Query);
-                if (query.TryGetValue("loginCode", out var code))
-                {
-                    model.LoginCode = code;
-                }
+            if (grant is null)
+                return null;
 
-                if (query.TryGetValue("returnUrl", out var url) && string.IsNullOrEmpty(returnUrl))
-                {
-                    returnUrl = url;
-                    ViewData["ReturnUrl"] = returnUrl;
-                }
-            }
+            var issuer = await userManager.FindByIdAsync(grant.IssuerId);
+            if (issuer?.SecurityStamp is null || issuer.SecurityStamp != grant.IssuerStamp ||
+                !await userService.CanLogin(CreateLoginContext(issuer)))
+                return null;
 
-            return returnUrl;
+            // Rebuild the issuer's current cookie claims; the receiving browser is anonymous.
+            var principal = await claimsTransformation.TransformAsync(await signInManager.CreateUserPrincipalAsync(issuer));
+            var permission = new PolicyRequirement(ImpersonationPlugin.CanImpersonateUser);
+            if (!(await authorizationService.AuthorizeAsync(principal, grant.UserId, permission)).Succeeded)
+                return null;
+
+            var target = grant.UserId == issuer.Id ? issuer : await userManager.FindByIdAsync(grant.UserId);
+            return target?.SecurityStamp is not null && target.SecurityStamp == grant.UserStamp ? target : null;
         }
 
         public class LoginSession
@@ -337,7 +372,7 @@ namespace BTCPayServer.Controllers
             {
                 return RedirectToAction("Login");
             }
-            if (user.IsDisabledTemporarily)
+            if (await userManager.IsLockedOutAsync(user))
                 return LockoutView(user);
             var session = LoginSession.Load(HttpContext.Session);
 
@@ -345,8 +380,8 @@ namespace BTCPayServer.Controllers
             try
             {
                 var k1 = Encoders.Hex.DecodeData(viewModel.LNURLEndpoint.ParseQueryString().Get("k1"));
-                if (lnurlAuthService.FinalLoginStore.TryRemove(user.Id, out var storedk1) &&
-                    storedk1.SequenceEqual(k1))
+                if (lnurlAuthService.FinalLoginStore.TryRemove(user.Id, out var challenge) &&
+                    challenge.IsValid(user) && challenge.K1.SequenceEqual(k1))
                 {
                     lnurlAuthService.FinalLoginStore.TryRemove(user.Id, out _);
                     return await RedirectLoginSuccess(user, session);
@@ -400,7 +435,7 @@ namespace BTCPayServer.Controllers
             {
                 return RedirectToAction("Login");
             }
-            if (user.IsDisabledTemporarily)
+            if (await userManager.IsLockedOutAsync(user))
                 return LockoutView(user);
 
             var session = LoginSession.Load(HttpContext.Session);
@@ -457,7 +492,7 @@ namespace BTCPayServer.Controllers
             {
                 return RedirectToAction("Login");
             }
-            if (user.IsDisabledTemporarily)
+            if (await userManager.IsLockedOutAsync(user))
                 return LockoutView(user);
 
             var session = LoginSession.Load(HttpContext.Session);
@@ -465,12 +500,15 @@ namespace BTCPayServer.Controllers
             var authenticatorCode = (model?.TwoFactorCode ?? "") .Replace(" ", string.Empty, StringComparison.InvariantCulture)
                 .Replace("-", string.Empty, StringComparison.InvariantCulture);
             var success = await userManager.VerifyTwoFactorTokenAsync(user, signInManager.Options.Tokens.AuthenticatorTokenProvider, authenticatorCode);
+            // A successful guess must also win the concurrency check, or parallel guesses bypass lockout.
+            var attemptResult = success ? await userManager.UpdateAsync(user) : await userManager.AccessFailedAsync(user);
+            if (!attemptResult.Succeeded)
+                return new TooManyRequestsResult(ZoneLimits.Login);
             if (success)
             {
                 return await RedirectLoginSuccess(user, session);
             }
 
-            await userManager.AccessFailedAsync(user);
             TempData.SetStatusMessageModel(new StatusMessageModel
             {
                 Severity = StatusMessageModel.StatusSeverity.Error,
@@ -488,18 +526,32 @@ namespace BTCPayServer.Controllers
             var loginContext = this.CreateLoginContext(user);
             if (!await userService.CanLogin(loginContext))
             {
-                signInManager.AuthenticationScheme = AuthenticationSchemes.LimitedLogin;
-                await signInManager.SignInAsync(user, session.ToAuthenticationProperties(true), session.AuthenticationMethod);
+                if (!user.AccessRestrictions.Exists(restriction => restriction.Type == UserAccessRestrictionConstants.Administrative))
+                {
+                    await HttpContext.SignOutAsync(IdentityConstants.ApplicationScheme);
+                    signInManager.AuthenticationScheme = AuthenticationSchemes.LimitedLogin;
+                    await signInManager.SignInAsync(user, session.ToAuthenticationProperties(true), session.AuthenticationMethod);
 
-                if (loginContext.FailedRedirectUrl is { } url)
-                    return Redirect(url);
+                    if (loginContext.FailedRedirectUrl is { } url)
+                        return Redirect(url);
+                }
 
                 TempData.SetStatusLoginResult(loginContext);
                 return RedirectToAction(nameof(Login), new { returnUrl = session.ReturnUrl });
             }
             else
             {
+                await HttpContext.SignOutAsync(AuthenticationSchemes.LimitedLogin);
                 await signInManager.SignInAsync(user, session.ToAuthenticationProperties(false), session.AuthenticationMethod);
+                if (await userManager.IsInRoleAsync(user, Roles.ServerAdmin))
+                {
+                    var serverSettings = await settingsRepository.GetSettingAsync<ServerSettings>() ?? new ServerSettings();
+                    if (string.IsNullOrWhiteSpace(serverSettings.BaseUrl))
+                    {
+                        serverSettings.UpdateBaseUrl(Request.GetRequestBaseUrl());
+                        await settingsRepository.UpdateSetting(serverSettings);
+                    }
+                }
             }
             await userManager.ResetAccessFailedCountAsync(user);
             return RedirectToLocal(session.ReturnUrl);
@@ -531,6 +583,7 @@ namespace BTCPayServer.Controllers
         [HttpPost("/register")]
         [AllowAnonymous]
         [ValidateAntiForgeryToken]
+        [RateLimitsFilter(ZoneLimits.Register, Scope = RateLimitsScope.RemoteAddress)]
         public async Task<IActionResult> Register(RegisterViewModel model, string returnUrl = null)
         {
             if (!CanLoginOrRegister())
@@ -591,10 +644,12 @@ namespace BTCPayServer.Controllers
         public string RegisteredUserId { get; set; }
         public bool RegisteredAdmin { get; set; }
 
-        [HttpGet("/logout")]
+        [HttpPost("/logout")]
+        [Authorize(AuthenticationSchemes = AuthenticationSchemes.LimitedLogin)]
         public async Task<IActionResult> Logout()
         {
             await signInManager.SignOutAsync();
+            await HttpContext.SignOutAsync(AuthenticationSchemes.LimitedLogin);
             HttpContext.DeleteUserPrefsCookie();
             return RedirectToAction(nameof(Login));
         }
@@ -690,9 +745,12 @@ namespace BTCPayServer.Controllers
             }
 
             var user = string.IsNullOrEmpty(userId) ? null : await userManager.FindByIdAsync(userId);
+            if (user != null && !await IsValidPasswordResetCode(user, code))
+                user = null;
             var hasPassword = user != null && await userManager.HasPasswordAsync(user);
             if (!string.IsNullOrEmpty(userId))
             {
+                ModelState.Remove(nameof(email));
                 email = user?.Email;
             }
 
@@ -716,8 +774,11 @@ namespace BTCPayServer.Controllers
             }
 
             var user = await userManager.FindByEmailAsync(model.Email);
-            if (user is null)
-                return RedirectToAction(nameof(Login));
+            if (user is null || !await IsValidPasswordResetCode(user, model.Code))
+            {
+                AddErrors(IdentityResult.Failed(userManager.ErrorDescriber.InvalidToken()));
+                return View(model);
+            }
             var hasPassword = await userManager.HasPasswordAsync(user);
             var needsInitialPassword = !await userManager.HasPasswordAsync(user);
             // Let unapproved users set a password. Otherwise, don't reveal that the user does not exist.
@@ -731,6 +792,7 @@ namespace BTCPayServer.Controllers
             var result = await userManager.ResetPasswordAsync(user!, model.Code, model.Password);
             if (result.Succeeded)
             {
+                securityStampInvalidator.Invalidate(user.Id);
                 TempData.SetStatusMessageModel(new StatusMessageModel
                 {
                     Severity = StatusMessageModel.StatusSeverity.Success,
@@ -814,6 +876,11 @@ namespace BTCPayServer.Controllers
         }
 
         #region Helpers
+
+        private Task<bool> IsValidPasswordResetCode(ApplicationUser user, string code)
+            => string.IsNullOrEmpty(code) ? Task.FromResult(false) :
+                userManager.VerifyUserTokenAsync(user, userManager.Options.Tokens.PasswordResetTokenProvider,
+                    UserManager<ApplicationUser>.ResetPasswordTokenPurpose, code);
 
         private void AddErrors(IdentityResult result)
         {

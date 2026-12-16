@@ -87,7 +87,8 @@ public class PosReceiptData
             var totalPrice = displayFormatter.Currency(cartItem.Price * cartItem.Count, currency, DisplayFormatter.CurrencyFormat.Symbol);
             var ident = selectedChoice.Title ?? selectedChoice.Id;
             var key = selectedChoice.PriceType == AppItemPriceType.Fixed ? ident : $"{ident} ({singlePrice})";
-            cartData.Add(key, $"{cartItem.Count} x {singlePrice} = {totalPrice}");
+            // Duplicate receipt keys are intentionally ignored to prevent checkout from failing.
+            cartData.TryAdd(key, $"{cartItem.Count} x {singlePrice} = {totalPrice}");
         }
 
         for (var i = 0; i < (jposData.Amounts ?? []).Length; i++)
@@ -105,6 +106,17 @@ public class PosReceiptData
         {
             jposData.UpdateFrom(summary);
             receiptData.UpdateTotals(jposData, order, summary, currency, displayFormatter);
+        }
+        else
+        {
+            jposData.UpdateFrom(new PoSOrder.OrderSummary());
+            jposData.Amounts = null;
+            jposData.CustomAmount = jposData.DiscountPercentage = jposData.TipPercentage = 0m;
+            foreach (var cartItem in jposData.Cart ?? [])
+            {
+                cartItem.Price = 0m;
+                cartItem.Count = 1;
+            }
         }
         receiptData.UpdateFromCart(choices, jposData, currency, displayFormatter);
         return receiptData;

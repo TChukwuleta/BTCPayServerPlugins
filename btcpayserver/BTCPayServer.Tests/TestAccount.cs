@@ -1,13 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using BTCPayServer.BIP78.Sender;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Controllers;
@@ -17,24 +14,20 @@ using BTCPayServer.Models.AccountViewModels;
 using BTCPayServer.Models.StoreViewModels;
 using BTCPayServer.Payments;
 using BTCPayServer.Payments.Lightning;
-using BTCPayServer.Payments.PayJoin.Sender;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Stores;
 using BTCPayServer.Services.Wallets;
-using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using NBitcoin;
-using NBitcoin.DataEncoders;
 using NBitcoin.Payment;
 using NBitpayClient;
 using NBXplorer.DerivationStrategy;
 using NBXplorer.Models;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
-using Npgsql;
 using Xunit;
 using Xunit.Sdk;
 
@@ -66,12 +59,8 @@ namespace BTCPayServer.Tests
         public async Task MakeAdmin(bool isAdmin = true)
         {
             using var scope = parent.PayTester.ServiceProvider.CreateScope();
-            var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-            var u = await userManager.FindByIdAsync(UserId);
-            if (isAdmin)
-                await userManager.AddToRoleAsync(u, Roles.ServerAdmin);
-            else
-                await userManager.RemoveFromRoleAsync(u, Roles.ServerAdmin);
+            var userService = scope.ServiceProvider.GetRequiredService<UserService>();
+            await userService.SetAdminUser(UserId, isAdmin);
             IsAdmin = isAdmin;
         }
 
@@ -366,96 +355,6 @@ namespace BTCPayServer.Tests
                 GenerateWalletResponseV.AccountKeyPath);
         }
         Logging.ILog TestLogs => this.parent.TestLogs;
-        public async Task<PSBT> SubmitPayjoin(Invoice invoice, PSBT psbt, string expectedError = null, bool senderError = false)
-        {
-            var endpoint = GetPayjoinBitcoinUrl(invoice, psbt.Network);
-            if (endpoint == null)
-            {
-                throw new InvalidOperationException("No payjoin endpoint for the invoice");
-            }
-            var pjClient = parent.PayTester.GetService<PayjoinClient>();
-            var storeRepository = parent.PayTester.GetService<StoreRepository>();
-            var store = await storeRepository.FindStore(StoreId);
-            var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(psbt.Network.NetworkSet.CryptoCode);
-            var handlers = parent.PayTester.GetService<PaymentMethodHandlerDictionary>();
-            var settings = store.GetPaymentMethodConfig<DerivationSchemeSettings>(pmi, handlers);
-            TestLogs.LogInformation($"Proposing {psbt.GetGlobalTransaction().GetHash()}");
-            if (expectedError is null && !senderError)
-            {
-                var proposed = await pjClient.RequestPayjoin(endpoint, new PayjoinWallet(settings), psbt, default);
-                TestLogs.LogInformation($"Proposed payjoin is {proposed.GetGlobalTransaction().GetHash()}");
-                Assert.NotNull(proposed);
-                return proposed;
-            }
-            else
-            {
-                if (senderError)
-                {
-                    await Assert.ThrowsAsync<PayjoinSenderException>(async () => await pjClient.RequestPayjoin(endpoint, new PayjoinWallet(settings), psbt, default));
-                }
-                else
-                {
-                    var ex = await Assert.ThrowsAsync<PayjoinReceiverException>(async () => await pjClient.RequestPayjoin(endpoint, new PayjoinWallet(settings), psbt, default));
-                    var split = expectedError.Split('|');
-                    Assert.Equal(split[0], ex.ErrorCode);
-                    if (split.Length > 1)
-                        Assert.Contains(split[1], ex.ReceiverMessage);
-                }
-                return null;
-            }
-        }
-
-        public async Task<Transaction> SubmitPayjoin(Invoice invoice, Transaction transaction, BTCPayNetwork network,
-            string expectedError = null)
-        {
-            var response =
-                await SubmitPayjoinCore(transaction.ToHex(), invoice, network.NBitcoinNetwork, expectedError);
-            if (response == null)
-                return null;
-            var signed = Transaction.Parse(await response.Content.ReadAsStringAsync(), network.NBitcoinNetwork);
-            return signed;
-        }
-
-        async Task<HttpResponseMessage> SubmitPayjoinCore(string content, Invoice invoice, Network network,
-            string expectedError)
-        {
-            var bip21 = GetPayjoinBitcoinUrl(invoice, network);
-            bip21.TryGetPayjoinEndpoint(out var endpoint);
-            var response = await parent.PayTester.HttpClient.PostAsync(endpoint,
-                new StringContent(content, Encoding.UTF8, "text/plain"));
-            if (expectedError != null)
-            {
-                var split = expectedError.Split('|');
-                Assert.False(response.IsSuccessStatusCode);
-                var error = JObject.Parse(await response.Content.ReadAsStringAsync());
-                if (split.Length > 0)
-                    Assert.Equal(split[0], error["errorCode"].Value<string>());
-                if (split.Length > 1)
-                    Assert.Contains(split[1], error["message"].Value<string>());
-                return null;
-            }
-            else
-            {
-                if (!response.IsSuccessStatusCode)
-                {
-                    var error = JObject.Parse(await response.Content.ReadAsStringAsync());
-                    Assert.Fail($"Error: {error["errorCode"].Value<string>()}: {error["message"].Value<string>()}");
-                }
-            }
-
-            return response;
-        }
-
-        public static BitcoinUrlBuilder GetPayjoinBitcoinUrl(Invoice invoice, Network network)
-        {
-            var parsedBip21 = new BitcoinUrlBuilder(
-                invoice.CryptoInfo.First(c => c.CryptoCode == network.NetworkSet.CryptoCode).PaymentUrls.BIP21,
-                network);
-            if (!parsedBip21.TryGetPayjoinEndpoint(out _))
-                return null;
-            return parsedBip21;
-        }
-
         class WebhookListener : IDisposable
         {
             private Client.Models.StoreWebhookData _wh;
@@ -665,55 +564,5 @@ retry:
             return lnAddrUser;
         }
 
-        public async Task ImportOldInvoices(string storeId = null)
-        {
-            storeId ??= StoreId;
-            var oldInvoices = File.ReadAllLines(TestUtils.GetTestDataFullPath("OldInvoices.csv"));
-            var oldPayments = File.ReadAllLines(TestUtils.GetTestDataFullPath("OldPayments.csv"));
-            var dbContext = this.parent.PayTester.GetService<ApplicationDbContextFactory>().CreateContext();
-            var db = (NpgsqlConnection)dbContext.Database.GetDbConnection();
-            await db.OpenAsync();
-            bool isHeader = true;
-            using (var writer = db.BeginTextImport("COPY \"Invoices\" (\"Id\",\"Blob\",\"Created\",\"ExceptionStatus\",\"Status\",\"StoreDataId\",\"Archived\",\"Blob2\") FROM STDIN DELIMITER ',' CSV HEADER"))
-            {
-                foreach (var invoice in oldInvoices)
-                {
-                    if (isHeader)
-                    {
-                        isHeader = false;
-                        await writer.WriteLineAsync(invoice);
-                    }
-                    else
-                    {
-                        var localInvoice = invoice.Replace("3sgUCCtUBg6S8LJkrbdfAWbsJMqByFLfvSqjG6xKBWEd", storeId);
-                        var fields = localInvoice.Split(',');
-                        var blob1 = ZipUtils.Unzip(Encoders.Hex.DecodeData(fields[1].Substring(2)));
-                        var matched = Regex.Match(blob1, "xpub[^\\\"-]*");
-                        if (matched.Success)
-                        {
-                            var xpub = (BitcoinExtPubKey)Network.Main.Parse(matched.Value);
-                            var xpubTestnet = xpub.ExtPubKey.GetWif(Network.RegTest).ToString();
-                            blob1 = blob1.Replace(xpub.ToString(), xpubTestnet);
-                            fields[1] = $"\\x{Encoders.Hex.EncodeData(ZipUtils.Zip(blob1))}";
-                            localInvoice = string.Join(',', fields);
-                        }
-                        await writer.WriteLineAsync(localInvoice);
-                    }
-                }
-                await writer.FlushAsync();
-            }
-            isHeader = true;
-            using (var writer = db.BeginTextImport("COPY \"Payments\" (\"Id\",\"Blob\",\"InvoiceDataId\",\"Accounted\",\"Blob2\",\"PaymentMethodId\") FROM STDIN DELIMITER ',' CSV HEADER"))
-            {
-                foreach (var invoice in oldPayments)
-                {
-                    var localPayment = invoice.Replace("3sgUCCtUBg6S8LJkrbdfAWbsJMqByFLfvSqjG6xKBWEd", storeId);
-                    // Old data could have Type to null.
-                    localPayment += "UNKNOWN";
-                    await writer.WriteLineAsync(localPayment);
-                }
-                await writer.FlushAsync();
-            }
-        }
     }
 }

@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
@@ -34,6 +35,11 @@ namespace BTCPayServer.Tests
         public Logging.ILog TestLogs => Server.TestLogs;
         public IPage Page { get; set; }
         public IBrowser Browser { get; private set; }
+        private IPlaywright _playwright;
+        private Task<IPlaywright> _playwrightCreation;
+        private CancellationTokenRegistration _cancellationRegistration;
+        private readonly TaskCompletionSource _disposeCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _disposed;
         public ServerTester Server { get; set; }
         public WalletId WalletId { get; set; }
         public string Password { get; private set; }
@@ -44,18 +50,30 @@ namespace BTCPayServer.Tests
 
         public async Task StartAsync()
         {
-            Server.PayTester.NoCSP = true;
             await Server.StartAsync();
             var builder = new ConfigurationBuilder();
             builder.AddUserSecrets("AB0AC1DD-9D26-485B-9416-56A33F268117");
+            builder.AddEnvironmentVariables();
             var conf = builder.Build();
-            var playwright = await Playwright.CreateAsync();
-            Browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+            var createPlaywright = Playwright.CreateAsync();
+            _playwrightCreation = createPlaywright;
+            _cancellationRegistration = Server.LifetimeToken.Register(static state =>
+                _ = ((PlaywrightTester)state).DisposeCoreAsync(true), this);
+            try
             {
-                Headless = Server.PayTester.InContainer || conf["PLAYWRIGHT_HEADLESS"] == "true",
+                _playwright = await createPlaywright.WaitAsync(Server.LifetimeToken);
+            }
+            catch (OperationCanceledException) when (Server.LifetimeToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            var headless = conf["PLAYWRIGHT_HEADLESS"];
+            Browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+            {
+                Headless = !string.IsNullOrEmpty(headless) && bool.Parse(headless),
                 ExecutablePath = conf["PLAYWRIGHT_EXECUTABLE"],
                 SlowMo = 0, // 50 if you want to slow down
-                Args = ["--disable-frame-rate-limit"] // Fix slowness on linux (https://github.com/microsoft/playwright/issues/34625#issuecomment-2822015672)
+                Args = ["--disable-frame-rate-limit"], // Fix slowness on linux (https://github.com/microsoft/playwright/issues/34625#issuecomment-2822015672)
             });
             var context = await Browser.NewContextAsync();
             Page = await context.NewPageAsync();
@@ -193,9 +211,10 @@ namespace BTCPayServer.Tests
 
                 return locator.First;
             }
-            catch (TimeoutException)
+            catch (TimeoutException ex)
             {
-                throw new TimeoutException($"Unable to find {className}");
+                var messages = await Page.Locator(".alert, .validation-summary-errors").AllTextContentsAsync();
+                throw new TimeoutException($"Unable to find {className} at {Page.Url}\nPage messages: {string.Join("\n", messages)}", ex);
             }
         }
 
@@ -282,7 +301,7 @@ namespace BTCPayServer.Tests
             {
                 TestLogs.LogInformation($"Replacing the wallet");
                 await Page.ClickAsync("#ActionsDropdownToggle");
-                await Page.ClickAsync("#ChangeWalletLink");
+                await Page.ClickAsync(".wallet-settings__replace-wallet");
                 await Page.FillAsync("#ConfirmInput", "REPLACE");
                 await Page.ClickAsync("#ConfirmContinue");
             }
@@ -343,7 +362,7 @@ namespace BTCPayServer.Tests
         public async Task Logout()
         {
             await Page.Locator("#menu-item-Account").ClickAsync();
-            await Page.Locator("#Nav-Logout").ClickAsync();
+            await Page.Locator(".global-nav__logout").ClickAsync();
         }
 
         public Task SkipWizard() => Page.ClickAsync("#SkipWizard");
@@ -358,7 +377,7 @@ namespace BTCPayServer.Tests
             else { await GoToUrl("/"); }
         }
 
-        public async Task AddUserToStore(string storeId, string email, string role)
+        public async Task AddUserToStore(string storeId, string email, string role, bool requireInvitation = false)
         {
             var addUser = Page.Locator("#AddUser");
             if (!await addUser.IsVisibleAsync())
@@ -366,10 +385,18 @@ namespace BTCPayServer.Tests
                 await GoToStore(storeId, StoreNavPages.Users);
             }
 
+            if (!requireInvitation)
+                await Page.Locator(".store-users__require-invitation").UncheckAsync();
+
             await Page.FillAsync("#Email", email);
             await Page.SelectOptionAsync("#Role", role);
+            var requireInvitationToggle = Page.Locator(".store-users__require-invitation");
+            var canSkipInvitation = await requireInvitationToggle.IsVisibleAsync();
             await Page.ClickAsync("#AddUser");
-            await FindAlertMessage(partialText: "The user has been added successfully");
+            if (requireInvitation || !canSkipInvitation)
+                await Expect(Page.Locator("#StoreInvitationSent")).ToHaveCountAsync(1);
+            else
+                await FindAlertMessage(partialText: "The user has been added successfully");
         }
 
         public async Task LogIn(string user, string password = "123456")
@@ -408,13 +435,6 @@ namespace BTCPayServer.Tests
 
         public async Task GoToServer(string navPages)
         {
-            if (navPages == nameof(ServerNavPages.Plugins))
-            {
-                await Page.ClickAsync("#globalNavPluginsToggle");
-                await Page.ClickAsync("#globalNavPluginsMenu #menu-item-Plugins");
-                return;
-            }
-
             await Page.ClickAsync("#globalNavServerToggle");
             if (navPages == nameof(ServerNavPages.Emails))
             {
@@ -428,10 +448,14 @@ namespace BTCPayServer.Tests
         public async Task ClickOnAllSectionLinks(string sectionSelector = "#menu-item")
         {
             List<string> links = [];
-            foreach (var locator in await Page.Locator($"{sectionSelector} .nav-link").AllAsync())
+            var linkLocator = Page.Locator($"{sectionSelector} a.nav-link");
+            if (await linkLocator.CountAsync() == 0)
+                linkLocator = Page.Locator($"{sectionSelector} a.dropdown-item");
+
+            foreach (var locator in await linkLocator.AllAsync())
             {
                 var link = await locator.GetAttributeAsync("href");
-                if (link is null or "/logout")
+                if (link is null)
                     continue;
                 Assert.NotNull(link);
                 links.Add(link);
@@ -489,7 +513,7 @@ namespace BTCPayServer.Tests
                 LightningTestImplementation.CoreLightning =>
                     $"type=clightning;server={((CLightningClient)Server.MerchantLightningD).Address.AbsoluteUri}",
                 LightningTestImplementation.LND =>
-                    $"type=lnd-rest;server={Server.MerchantLnd.Swagger.BaseUrl};allowinsecure=true",
+                    $"type=lnd-rest;server={Server.MerchantLnd.Swagger.BaseUrl}",
                 _ => null
             };
 
@@ -610,31 +634,77 @@ namespace BTCPayServer.Tests
 
         public async ValueTask DisposeAsync()
         {
-            static async Task Try(Func<Task> action)
+            _ = DisposeCoreAsync(false);
+            await _disposeCompletion.Task.ConfigureAwait(false);
+        }
+
+        async Task DisposeCoreAsync(bool abort)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+            try
             {
+                var timeout = TimeSpan.FromSeconds(30);
+                if (abort)
+                {
+                    TestLogs.LogInformation("Aborting PlaywrightTester");
+                    try
+                    {
+                        if (Browser is not null)
+                        {
+                            await Browser.CloseAsync().WaitAsync(timeout);
+                            Browser = null;
+                            Page = null;
+                        }
+                    }
+                    catch { }
+                }
+                else
+                {
+                    try
+                    {
+                        if (Page is not null)
+                        {
+                            await Page.CloseAsync().WaitAsync(timeout);
+                            Page = null;
+                        }
+                    }
+                    catch { }
+
+                    try
+                    {
+                        if (Browser is not null)
+                        {
+                            await Browser.CloseAsync().WaitAsync(timeout);
+                            Browser = null;
+                        }
+                    }
+                    catch { }
+                }
+
+                var playwright = Interlocked.Exchange(ref _playwright, null);
+                if (playwright is null && _playwrightCreation is not null)
+                {
+                    try
+                    {
+                        playwright = await _playwrightCreation.WaitAsync(timeout);
+                    }
+                    catch { }
+                }
                 try
                 {
-                    await action();
+                    playwright?.Dispose();
                 }
                 catch { }
+                _cancellationRegistration.Dispose();
+                if (Server is not null)
+                    await Server.DisposeAsync();
+                _disposeCompletion.TrySetResult();
             }
-
-            await Try(async () =>
+            catch (Exception ex)
             {
-                if (Page is null)
-                    return;
-                await Page.CloseAsync();
-                Page = null;
-            });
-
-            await Try(async () =>
-            {
-                if (Browser is null)
-                    return;
-                await Browser.CloseAsync();
-                Browser = null;
-            });
-            Server?.Dispose();
+                _disposeCompletion.TrySetException(ex);
+            }
         }
 
         public async Task<string> FundStoreWallet(WalletId walletId = null, int coins = 1, decimal denomination = 1m)
@@ -661,7 +731,15 @@ namespace BTCPayServer.Tests
 
             await Server.ExplorerNode.GenerateAsync(1);
             await Page.ReloadAsync();
-            await Page.Locator("#CancelWizard").ClickAsync();
+            try
+            {
+                await Page.Locator("#CancelWizard").ClickAsync();
+            }
+            catch
+            {
+                await TakeScreenshot("flaky-FundStoreWallet.png");
+                throw;
+            }
             return addressStr;
         }
 
@@ -918,7 +996,7 @@ namespace BTCPayServer.Tests
         public async Task AssertPageAccess(bool shouldHaveAccess, string url)
         {
             await GoToUrl(url);
-            await Page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
+            await Page.WaitForLoadStateAsync(LoadState.Load);
             var content = await Page.ContentAsync();
             Assert.DoesNotContain("404 - Page not found", content);
             if (shouldHaveAccess)
@@ -999,9 +1077,14 @@ namespace BTCPayServer.Tests
 
         public GlobalSearchPMO GlobalSearch => new GlobalSearchPMO(this);
 
+        public SearchFiltersPMO SearchFilters => new SearchFiltersPMO(this);
+
         public async Task WaitLoggedIn()
         {
-            await Page.WaitForURLAsync(ServerUri.AbsoluteUri + $"stores/{StoreId}");
+            if (StoreId is null)
+                await Page.WaitForURLAsync(ServerUri.AbsoluteUri + $"stores/create");
+            else
+                await Page.WaitForURLAsync(ServerUri.AbsoluteUri + $"stores/{StoreId}");
         }
     }
 }

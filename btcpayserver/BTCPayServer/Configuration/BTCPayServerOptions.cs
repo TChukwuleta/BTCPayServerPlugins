@@ -1,9 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Net;
 using BTCPayServer.Logging;
-using BTCPayServer.SSH;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using NBitcoin;
@@ -36,6 +35,8 @@ namespace BTCPayServer.Configuration
             get;
             private set;
         }
+
+        public bool DisableUI { get; set; }
 
         public static string GetDebugLog(IConfiguration configuration)
         {
@@ -74,9 +75,9 @@ namespace BTCPayServer.Configuration
                 else
                 {
                     if (conf.GetOrDefault<string>("SQLITEFILE", null) != null)
-                        throw new ConfigException("SQLITE backend support is out of support. Please migrate to Postgres by following the following instructions (https://github.com/btcpayserver/btcpayserver/blob/master/docs/db-migration.md). If you don't want to update, you can try to start this instance by using the command line argument --deprecated");
+                        throw new ConfigException("SQLITE backend support is out of support. Please migrate to Postgres by following the historical instructions (https://github.com/btcpayserver/btcpayserver/blob/v1.13.7/docs/db-migration.md). If you don't want to update, you can try to start this instance by using the command line argument --deprecated");
                     if (conf.GetOrDefault<string>("MYSQL", null) != null)
-                        throw new ConfigException("MYSQL backend support is out of support. Please migrate to Postgres by following the following instructions (https://github.com/btcpayserver/btcpayserver/blob/master/docs/db-migration.md). If you don't want to update, you can try to start this instance by using the command line argument --deprecated");
+                        throw new ConfigException("MYSQL backend support is out of support. Please migrate to Postgres by following the historical instructions (https://github.com/btcpayserver/btcpayserver/blob/v1.13.7/docs/db-migration.md). If you don't want to update, you can try to start this instance by using the command line argument --deprecated");
                 }
             }
             DockerDeployment = conf.GetOrDefault<bool>("dockerdeployment", true);
@@ -96,49 +97,6 @@ namespace BTCPayServer.Configuration
 
             UpdateUrl = conf.GetOrDefault<Uri>("updateurl", null);
 
-            var sshSettings = ParseSSHConfiguration(conf);
-            if ((!string.IsNullOrEmpty(sshSettings.Password) || !string.IsNullOrEmpty(sshSettings.KeyFile)) && !string.IsNullOrEmpty(sshSettings.Server))
-            {
-                int waitTime = 0;
-                while (!string.IsNullOrEmpty(sshSettings.KeyFile) && !File.Exists(sshSettings.KeyFile))
-                {
-                    if (waitTime++ < 5)
-                        System.Threading.Thread.Sleep(1000);
-                    else
-                        throw new ConfigException($"sshkeyfile does not exist");
-                }
-
-                if (sshSettings.Port > ushort.MaxValue ||
-                   sshSettings.Port < ushort.MinValue)
-                    throw new ConfigException($"ssh port is invalid");
-                if (!string.IsNullOrEmpty(sshSettings.Password) && !string.IsNullOrEmpty(sshSettings.KeyFile))
-                    throw new ConfigException($"sshpassword or sshkeyfile should be provided, but not both");
-                try
-                {
-                    sshSettings.CreateConnectionInfo();
-                    SSHSettings = sshSettings;
-                }
-                catch (NotSupportedException ex)
-                {
-                    Logs.Configuration.LogWarning($"The SSH key is not supported ({ex.Message}), try to generate the key with ssh-keygen using \"-m PEM\". Skipping SSH configuration...");
-                }
-                catch (Exception ex)
-                {
-                    Logs.Configuration.LogWarning(ex, "Error while loading SSH settings");
-                }
-            }
-
-            var fingerPrints = conf.GetOrDefault<string>("sshtrustedfingerprints", "");
-            if (!string.IsNullOrEmpty(fingerPrints))
-            {
-                foreach (var fingerprint in fingerPrints.Split(';', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    if (!SSHFingerprint.TryParse(fingerprint, out var f))
-                        throw new ConfigException($"Invalid ssh fingerprint format {fingerprint}");
-                    SSHSettings?.TrustedFingerprints.Add(f);
-                }
-            }
-
             RootPath = conf.GetOrDefault<string>("rootpath", "/");
             if (!RootPath.StartsWith("/", StringComparison.InvariantCultureIgnoreCase))
                 RootPath = "/" + RootPath;
@@ -154,53 +112,27 @@ namespace BTCPayServer.Configuration
             }
 
             DisableRegistration = conf.GetOrDefault<bool>("disable-registration", true);
-            RecommendedPlugins = conf.GetOrDefault("recommended-plugins", "").ToLowerInvariant().Split('\r', '\n', '\t', ' ').Where(s => !string.IsNullOrEmpty(s)).Distinct().ToArray();
+            DisableUI = conf.GetOrDefault("disableui", false);
+            DisableSSRFProtection = conf.GetOrDefault<bool>("disablessrfprotection", false);
+            try
+            {
+                SSRFExceptions = SSRFAllowedDestination.ParseList(conf.GetOrDefault<string>("ssrfexceptions", null));
+            }
+            catch (FormatException ex)
+            {
+                throw new ConfigException(ex.Message);
+            }
             CheatMode = conf.GetOrDefault("cheatmode", false);
             if (CheatMode && this.NetworkType == ChainName.Mainnet)
                 throw new ConfigException($"cheatmode can't be used on mainnet");
         }
 
-        public string[] RecommendedPlugins { get; set; }
         public bool CheatMode { get; set; }
-
-        private SSHSettings ParseSSHConfiguration(IConfiguration conf)
-        {
-            var settings = new SSHSettings();
-            settings.Server = conf.GetOrDefault<string>("sshconnection", null);
-            if (settings.Server != null)
-            {
-                var parts = settings.Server.Split(':');
-                if (parts.Length == 2 && int.TryParse(parts[1], out int port))
-                {
-                    settings.Port = port;
-                    settings.Server = parts[0];
-                }
-                else
-                {
-                    settings.Port = 22;
-                }
-
-                parts = settings.Server.Split('@');
-                if (parts.Length == 2)
-                {
-                    settings.Username = parts[0];
-                    settings.Server = parts[1];
-                }
-                else
-                {
-                    settings.Username = "root";
-                }
-            }
-            settings.Password = conf.GetOrDefault<string>("sshpassword", "");
-            settings.KeyFile = conf.GetOrDefault<string>("sshkeyfile", "");
-            settings.AuthorizedKeysFile = conf.GetOrDefault<string>("sshauthorizedkeys", "");
-            settings.KeyFilePassword = conf.GetOrDefault<string>("sshkeyfilepassword", "");
-            return settings;
-        }
+        public bool DisableSSRFProtection { get; set; }
+        internal IReadOnlyList<SSRFAllowedDestination> SSRFExceptions { get; private set; } = [];
 
         public string RootPath { get; set; }
         public bool DockerDeployment { get; set; }
-        public SSHSettings SSHSettings { get; set; }
         public string TorrcFile { get; set; }
         public string[] TorServices { get; set; }
         public Uri UpdateUrl { get; set; }

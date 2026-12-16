@@ -28,6 +28,8 @@ namespace BTCPayServer.PayoutProcessors.Lightning;
 
 public class LightningAutomatedPayoutProcessor : BaseAutomatedPayoutProcessor<LightningAutomatedPayoutBlob>
 {
+	public const double MaxRoutingFeePercent = 3.0;
+
 	private readonly BTCPayNetworkJsonSerializerSettings _btcPayNetworkJsonSerializerSettings;
 	private readonly LightningClientFactoryService _lightningClientFactoryService;
 	private readonly IOptions<LightningNetworkOptions> _options;
@@ -71,40 +73,54 @@ public class LightningAutomatedPayoutProcessor : BaseAutomatedPayoutProcessor<Li
 		{
 			State = PayoutState.InProgress,
 			PayoutId = payoutData.Id,
-			Proof = null
+			Proof = null,
+            ExpectedState = PayoutState.AwaitingPayment
 		});
 		if (res != MarkPayoutRequest.PayoutPaidResult.Ok)
             return InvalidState(payoutData.Id);
-        ResultVM result;
-        var claim = await _payoutHandler.ParseClaimDestination(blob.Destination, cancellationToken);
-        switch (claim.destination)
+        ResultVM result = null;
+        BOLT11PaymentRequest paymentRequest = null;
+        try
         {
-            case LNURLPayClaimDestinaton lnurlPayClaimDestinaton:
-                var lnurlResult = await GetInvoiceFromLNURL(payoutData, _payoutHandler, blob,
-                    lnurlPayClaimDestinaton, cancellationToken);
-                if (lnurlResult.Item2 is not null)
-                {
-                    result = lnurlResult.Item2;
-                }
-                else
-                {
-                    result = await TrypayBolt(lightningClient, blob, payoutData, lnurlResult.Item1, cancellationToken);
-                }
-                break;
+            var claim = await _payoutHandler.ParseClaimDestination(blob.Destination, cancellationToken);
+            switch (claim.destination)
+            {
+                case LNURLPayClaimDestinaton lnurlPayClaimDestinaton:
+                    (paymentRequest, result) = await GetInvoiceFromLNURL(payoutData, _payoutHandler, blob,
+                        lnurlPayClaimDestinaton, cancellationToken);
+                    break;
 
-            case BoltInvoiceClaimDestination item1:
-                result = await TrypayBolt(lightningClient, blob, payoutData, item1.PaymentRequest, cancellationToken);
-                break;
-            default:
-                result = new ResultVM
-                {
-                    PayoutId = payoutData.Id,
-                    Success = false,
-                    Destination = blob.Destination,
-                    Message = claim.error
-                };
-                break;
+                case BoltInvoiceClaimDestination item1:
+                    paymentRequest = item1.PaymentRequest;
+                    break;
+                default:
+                    result = new ResultVM
+                    {
+                        PayoutId = payoutData.Id,
+                        Success = false,
+                        Destination = blob.Destination,
+                        Message = claim.error
+                    };
+                    break;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
         }
+        catch (Exception ex)
+        {
+            result = new ResultVM
+            {
+                PayoutId = payoutData.Id,
+                Success = false,
+                Destination = blob.Destination,
+                Message = ex.Message
+            };
+        }
+
+        if (paymentRequest is null && payoutData.State == PayoutState.InProgress)
+            payoutData.State = PayoutState.AwaitingPayment;
+
+        if (paymentRequest is not null)
+            result = await TrypayBolt(lightningClient, blob, payoutData, paymentRequest, cancellationToken);
 
         if (result.Success is false && blob.NonInteractiveOnly)
             payoutData.State = PayoutState.Cancelled;
@@ -165,7 +181,8 @@ public class LightningAutomatedPayoutProcessor : BaseAutomatedPayoutProcessor<Li
         try
         {
             var lnurlPayRequestCallbackResponse =
-                await lnurlInfo.SendRequest(lm, this.Network.NBitcoinNetwork, httpClient, cancellationToken: cancellationToken);
+                await lnurlInfo.SendRequest(lm, this.Network.NBitcoinNetwork,
+                    handler.CreateClient(lnurlInfo.Callback), cancellationToken: cancellationToken);
 
             return (lnurlPayRequestCallbackResponse.GetPaymentRequest(this.Network.NBitcoinNetwork), null);
         }
@@ -229,7 +246,8 @@ public class LightningAutomatedPayoutProcessor : BaseAutomatedPayoutProcessor<Li
             var pay = await lightningClient.Pay(bolt11PaymentRequest.ToString(),
                 new PayInvoiceParams()
                 {
-                    Amount = new LightMoney((decimal)payoutData.Amount, LightMoneyUnit.BTC)
+                    Amount = new LightMoney((decimal)payoutData.Amount, LightMoneyUnit.BTC),
+                    MaxFeePercent = MaxRoutingFeePercent
                 }, cancellationToken);
             if (pay is { Result: PayResult.CouldNotFindRoute })
             {
@@ -262,12 +280,22 @@ public class LightningAutomatedPayoutProcessor : BaseAutomatedPayoutProcessor<Li
             LightningPayment payment = null;
             try
             {
-                payment = await lightningClient.GetPayment(bolt11PaymentRequest.PaymentHash.ToString(), cancellationToken);
+                // Pay bounds itself with its send timeout, this lookup has no deadline of its own: the node
+                // belongs to the store, so it must not be able to hold the processor for as long as it likes.
+                // WaitAsync also bounds clients which don't observe the token they are given.
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                cts.CancelAfter(PayInvoiceParams.DefaultSendTimeout);
+                payment = await lightningClient.GetPayment(bolt11PaymentRequest.PaymentHash.ToString(), cts.Token)
+                    .WaitAsync(cts.Token);
             }
             catch (Exception ex)
             {
                 errorReason ??= ex.Message;
             }
+            // A send error followed by a completed lookup should not normally happen, but a false-positive
+            // success is safer than a false negative, which could cause an already-paid payout to be retried.
+            if (payment?.Status == LightningPaymentStatus.Complete && success is false)
+                success = true;
             success ??= payment?.Status switch
             {
                 LightningPaymentStatus.Complete => true,

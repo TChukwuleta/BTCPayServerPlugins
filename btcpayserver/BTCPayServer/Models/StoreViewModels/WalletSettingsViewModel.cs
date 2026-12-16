@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Newtonsoft.Json;
 
 namespace BTCPayServer.Models.StoreViewModels
@@ -12,15 +13,13 @@ namespace BTCPayServer.Models.StoreViewModels
 
         [Display(Name = "Enabled")]
         public bool Enabled { get; set; }
-        public bool CanUsePayJoin { get; set; }
-
-        [Display(Name = "Enable Payjoin/P2EP")]
-        public bool PayJoinEnabled { get; set; }
-
         [Display(Name = "Label")]
         public string Label { get; set; }
 
         public string DerivationSchemeInput { get; set; }
+        [BindNever]
+        [Display(Name = "Output descriptor")]
+        public string OutputDescriptor { get; set; }
         public bool IsMultiSig => AccountKeys.Count > 1;
 
         public List<WalletSettingsAccountKeyViewModel> AccountKeys { get; set; } = new();

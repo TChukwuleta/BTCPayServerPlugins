@@ -4,10 +4,12 @@ using System.Threading.Tasks;
 using BTCPayServer.Data;
 using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.HostedServices;
+using BTCPayServer.Services;
 using BTCPayServer.Services.Apps;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.PaymentRequests;
 using BTCPayServer.Services.Stores;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 
 namespace BTCPayServer.Security;
@@ -48,7 +50,7 @@ public class SetContextFilter(
             httpContext.SetStoresData(stores);
 
         //TODO: We should probably do this on controller specific filters, this would be better example for plugins
-        if (httpContext.Items.TryGetValue(BuiltInPermissionScopeProvider.AdditionalScopeKey, out var o) && o is IEnumerable<BuiltInPermissionScopeProvider.AdditionalScope> additionalScopes)
+        if (httpContext.Items.TryGetValue(BuiltInPermissionScopeProvider.AdditionalScopeKey, out var o) && o is IEnumerable<RouteStoreResolver.AdditionalScope> additionalScopes)
         {
             foreach (var additionalScope in additionalScopes)
             {

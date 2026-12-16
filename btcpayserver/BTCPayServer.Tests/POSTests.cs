@@ -1,12 +1,19 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using BTCPayServer.Abstractions.Form;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Controllers;
 using BTCPayServer.Data;
+using BTCPayServer.Events;
+using BTCPayServer.Forms;
+using BTCPayServer.Forms.Models;
 using BTCPayServer.HostedServices;
 using BTCPayServer.Hosting;
 using BTCPayServer.Models.AppViewModels;
@@ -20,7 +27,10 @@ using BTCPayServer.Views.Server;
 using BTCPayServer.Views.Stores;
 using LNURL;
 using Microsoft.AspNetCore.Components.Forms;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Primitives;
 using Microsoft.Playwright;
 using NBitcoin;
 using Newtonsoft.Json;
@@ -79,7 +89,7 @@ fruit tea:
   inventory: 5
   custom: true
 ";
-        var parsedDefault =     MigrationStartupTask.ParsePOSYML(testOriginalDefaultYmlTemplate);
+        var parsedDefault =     TestUtils.ParsePOSYML(testOriginalDefaultYmlTemplate);
         Assert.Equal(6, parsedDefault.Length);
         Assert.Equal( "Green Tea" ,parsedDefault[0].Title);
         Assert.Equal( "green tea" ,parsedDefault[0].Id);
@@ -182,6 +192,9 @@ fruit tea:
             await s.Server.ExplorerNode.SendToAddressAsync(BitcoinAddress.Create(address, Network.RegTest), Money.Coins(1.0m));
 
             // One 0 amount invoice
+            var store = await client.GetStore(s.StoreId);
+            store.AllowZeroAmountInvoices = true;
+            await client.UpdateStore(store.Id, store);
             var freeInvoiceId = await s.CreateInvoice(amount: 0m);
             TestLogs.LogInformation($"Free invoice ID: {freeInvoiceId}");
 
@@ -325,7 +338,7 @@ goodies:
   price: 0
 ";
             vmpos.Currency = "EUR";
-            vmpos.Template = AppService.SerializeTemplate(MigrationStartupTask.ParsePOSYML(vmpos.Template));
+            vmpos.Template = AppService.SerializeTemplate(TestUtils.ParsePOSYML(vmpos.Template));
             Assert.IsType<RedirectToActionResult>(pos.UpdatePointOfSale(app.Id, vmpos).Result);
             await pos.UpdatePointOfSale(app.Id).AssertViewModelAsync<UpdatePointOfSaleViewModel>();
             var publicApps = user.GetController<UIPointOfSaleController>();
@@ -343,13 +356,68 @@ goodies:
             Assert.IsType<NotFoundResult>(publicApps
                 .ViewPointOfSale(app.Id, PosViewType.Cart, 0, choiceKey: "apple").Result);
 
-            var redirectToCheckout = Assert.IsType<RedirectToActionResult>(publicApps.ViewPointOfSale(app.Id, PosViewType.Cart, 0, choiceKey: "goodies").Result);
+            var client = await user.CreateClient();
+            var store = await client.GetStore(user.StoreId);
+            store.AllowZeroAmountInvoices = true;
+            await client.UpdateStore(store.Id, store);
+
+            var invoiceEvents = new ConcurrentQueue<InvoiceEvent>();
+            using var invoiceEventsSubscription = tester.PayTester.GetService<EventAggregator>()
+                .Subscribe<InvoiceEvent>(evt => invoiceEvents.Enqueue(evt));
+            RedirectToActionResult redirectToCheckout = null;
+            var completedInvoice = await tester.WaitForEvent<InvoiceEvent>(async () =>
+            {
+                redirectToCheckout = Assert.IsType<RedirectToActionResult>(
+                    await publicApps.ViewPointOfSale(app.Id, PosViewType.Cart, 0, choiceKey: "goodies"));
+            }, evt => evt.Name == InvoiceEvent.Completed && evt.Invoice.Metadata.ItemCode == "goodies");
             Assert.Equal("InvoiceReceipt", redirectToCheckout.ActionName);
             var invoiceId = redirectToCheckout.RouteValues!["invoiceId"]!.ToString();
-            var client = await user.CreateClient();
+            Assert.Equal(invoiceId, completedInvoice.InvoiceId);
+            var zeroAmountEvents = invoiceEvents.Where(evt => evt.InvoiceId == invoiceId).ToArray();
+            Assert.Null(Assert.Single(zeroAmountEvents, evt => evt.Name == InvoiceEvent.Created).PreviousStatus);
+            Assert.Equal(InvoiceStatus.New,
+                Assert.Single(zeroAmountEvents, evt => evt.Name == InvoiceEvent.PaidInFull).PreviousStatus);
+            Assert.Equal(InvoiceStatus.Processing,
+                Assert.Single(zeroAmountEvents, evt => evt.Name == InvoiceEvent.Confirmed).PreviousStatus);
+            Assert.Equal(InvoiceStatus.Processing, completedInvoice.PreviousStatus);
             var inv = await client.GetInvoice(invoiceId);
             Assert.Equal(0, inv.Amount);
             Assert.NotEqual(InvoiceType.TopUp, inv.Type);
+
+            // marking an expired invoice invalid should not increment the inventory
+            vmpos = await pos.UpdatePointOfSale(app.Id).AssertViewModelAsync<UpdatePointOfSaleViewModel>();
+            vmpos.Template = AppService.SerializeTemplate(TestUtils.ParsePOSYML(@"
+inventoryitem:
+  price: 1.0
+  title: good apple
+  inventory: 1
+"));
+            Assert.IsType<RedirectToActionResult>(pos.UpdatePointOfSale(app.Id, vmpos).Result);
+            var inventoryRedirect = Assert.IsType<RedirectToActionResult>(await publicApps
+                .ViewPointOfSale(app.Id, PosViewType.Cart, 1, choiceKey: "inventoryitem"));
+            Assert.Equal("UIInvoice", inventoryRedirect.ControllerName);
+            var inventoryInvoiceId = inventoryRedirect.RouteValues!["invoiceId"]!.ToString();
+            var appsService = tester.PayTester.GetService<AppService>();
+            async Task<int?> ItemInventory()
+            {
+                var fresh = await appsService.GetApp(app.Id, PointOfSaleAppType.AppType);
+                return AppService.Parse(fresh!.GetSettings<PointOfSaleSettings>().Template)
+                    .Single(item => item.Id == "inventoryitem").Inventory;
+            }
+            var inventoryUpdater = tester.PayTester.GetService<IEnumerable<IHostedService>>()
+                .OfType<AppInventoryUpdaterHostedService>().Single();
+            await inventoryUpdater.WaitForPendingEventsAsync();
+            Assert.Equal(0, await ItemInventory());
+            var expiredInvoice = await tester.WaitForEvent<InvoiceEvent>(
+                () => tester.PayTester.InvoiceRepository.UpdateInvoiceExpiry(inventoryInvoiceId, TimeSpan.Zero),
+                evt => evt.InvoiceId == inventoryInvoiceId && evt.Name == InvoiceEvent.Expired);
+            Assert.Equal(InvoiceStatus.New, expiredInvoice.PreviousStatus);
+            await inventoryUpdater.WaitForPendingEventsAsync();
+            Assert.Equal(1, await ItemInventory());
+            var invoiceController = tester.PayTester.GetController<UIInvoiceController>(user.UserId, user.StoreId);
+            Assert.IsType<JsonResult>(await invoiceController.ChangeInvoiceState(inventoryInvoiceId, "invalid"));
+            await inventoryUpdater.WaitForPendingEventsAsync();
+            Assert.Equal(1, await ItemInventory());
 
             // List
             appList = Assert.IsType<ListAppsViewModel>(Assert.IsType<ViewResult>(apps.ListApps(user.StoreId).Result).Model);
@@ -790,6 +858,12 @@ goodies:
                 await AssertInvoiceAmount(s, "1.50000000 BTC");
             }
 
+            using (var response = await s.Server.PayTester.HttpClient.GetAsync($"BTC/lnurl/pay/app/{appId}/black-tea"))
+                Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            using (var response = await s.Server.PayTester.HttpClient.GetAsync($"apps/{appId}/pos/print"))
+                Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+
+            await s.Page.GetByLabel("Request customer data on checkout").SelectOptionAsync("");
             await s.Page.FillAsync("#DefaultTaxRate", "10");
             await s.ClickPagePrimary();
 
@@ -955,7 +1029,6 @@ goodies:
 
             // Receipt
             await s.Page.ClickAsync("#ReceiptLink");
-
             await AssertReceipt(s, new()
             {
                 Items = [
@@ -969,6 +1042,11 @@ goodies:
                     new("Total", "4,65 €")
                 ]
             });
+
+            var client = await s.AsTestAccount().CreateClient();
+            var store = await client.GetStore(s.StoreId);
+            store.AllowZeroAmountInvoices = true;
+            await client.UpdateStore(store.Id, store);
 
             await s.GoToUrl(keypadUrl);
             await s.Page.ClickAsync("#ItemsListToggle");
@@ -1044,6 +1122,7 @@ goodies:
 
         private async Task AssertReceipt(PlaywrightTester s, AssertReceiptAssertion assertion)
         {
+            await s.Page.WaitForSelectorAsync("#ReceiptLinkPrint");
             await AssertReceipt(s, assertion, "#CartData table tbody tr", "#CartData table tfoot tr");
             // Receipt print
             var o = s.Page.Context.WaitForPageAsync();
@@ -1056,22 +1135,32 @@ goodies:
 
         private async Task AssertReceipt(PlaywrightTester s, AssertReceiptAssertion assertion, string itemSelector, string sumsSelector)
         {
-            var items = await s.Page.QuerySelectorAllAsync(itemSelector);
-            var sums = await s.Page.QuerySelectorAllAsync(sumsSelector);
-            Assert.Equal(assertion.Items.Length, items.Count);
-            Assert.Equal(assertion.Sums.Length, sums.Count);
-            for (int i = 0; i < assertion.Items.Length; i++)
+            try
             {
-                var txt = (await items[i].TextContentAsync()).NormalizeWhitespaces();
-                Assert.Contains(assertion.Items[i].Key.NormalizeWhitespaces(), txt);
-                Assert.Contains(assertion.Items[i].Value.NormalizeWhitespaces(), txt);
-            }
+                var itemRows = s.Page.Locator(itemSelector);
+                var sumRows = s.Page.Locator(sumsSelector);
+                await Expect(itemRows).ToHaveCountAsync(assertion.Items.Length);
+                await Expect(sumRows).ToHaveCountAsync(assertion.Sums.Length);
+                var items = await itemRows.ElementHandlesAsync();
+                var sums = await sumRows.ElementHandlesAsync();
+                for (int i = 0; i < assertion.Items.Length; i++)
+                {
+                    var txt = (await items[i].TextContentAsync()).NormalizeWhitespaces();
+                    Assert.Contains(assertion.Items[i].Key.NormalizeWhitespaces(), txt);
+                    Assert.Contains(assertion.Items[i].Value.NormalizeWhitespaces(), txt);
+                }
 
-            for (int i = 0; i < assertion.Sums.Length; i++)
+                for (int i = 0; i < assertion.Sums.Length; i++)
+                {
+                    var txt = (await sums[i].TextContentAsync()).NormalizeWhitespaces();
+                    Assert.Contains(assertion.Sums[i].Key.NormalizeWhitespaces(), txt);
+                    Assert.Contains(assertion.Sums[i].Value.NormalizeWhitespaces(), txt);
+                }
+            }
+            catch
             {
-                var txt = (await sums[i].TextContentAsync()).NormalizeWhitespaces();
-                Assert.Contains(assertion.Sums[i].Key.NormalizeWhitespaces(), txt);
-                Assert.Contains(assertion.Sums[i].Value.NormalizeWhitespaces(), txt);
+                await s.TakeScreenshot("Flaky-POSTests.png");
+                throw;
             }
         }
 
@@ -1110,13 +1199,23 @@ goodies:
             vmpos.Currency = "EUR";
             Assert.IsType<RedirectToActionResult>(pos.UpdatePointOfSale(app.Id, vmpos).Result);
 
-            // Failing requests
+            var client = await user.CreateClient();
+            var store = await client.GetStore(user.StoreId);
+            store.AllowZeroAmountInvoices = true;
+            await client.UpdateStore(store.Id, store);
+
+            // Clamped requests
             var (invoiceId1, error1) = await PosJsonRequest(tester, app.Id, "amount=-21&discount=10&tip=2");
-            Assert.Null(invoiceId1);
-            Assert.Equal("Negative amount is not allowed", error1);
+            Assert.NotNull(invoiceId1);
+            Assert.Null(error1);
+            var invoice1 = await user.BitPay.GetInvoiceAsync(invoiceId1);
+            Assert.Equal(0.00m, invoice1.Price);
+
             var (invoiceId2, error2) = await PosJsonRequest(tester, app.Id, "amount=21&discount=-10&tip=-2");
-            Assert.Null(invoiceId2);
-            Assert.Equal("Negative tip or discount is not allowed", error2);
+            Assert.NotNull(invoiceId2);
+            Assert.Null(error2);
+            var invoice2 = await user.BitPay.GetInvoiceAsync(invoiceId2);
+            Assert.Equal(21.00m, invoice2.Price);
 
             // Successful request
             var (invoiceId3, error3) = await PosJsonRequest(tester, app.Id, "amount=21");
@@ -1124,11 +1223,60 @@ goodies:
             Assert.Null(error3);
 
             // Check generated invoice
-            var invoices = await user.BitPay.GetInvoicesAsync();
-            var invoice = invoices.First();
+            var invoice = await user.BitPay.GetInvoiceAsync(invoiceId3);
             Assert.Equal(invoiceId3, invoice.Id);
             Assert.Equal(21.00m, invoice.Price);
             Assert.Equal("EUR", invoice.Currency);
+        }
+
+        [Fact]
+        [Trait("Integration", "Integration")]
+        public async Task POSFormRestoresRoutingAfterValidation()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync();
+
+            var formDataService = tester.PayTester.GetService<FormDataService>();
+            var formData = new FormData
+            {
+                StoreId = user.StoreId,
+                Name = "test",
+                Config = new Form
+                {
+                    Fields = [Field.Create("Name", "name", "", true, null)]
+                }.ToString()
+            };
+            await formDataService.AddOrUpdateForm(formData);
+
+            var appService = tester.PayTester.GetService<AppService>();
+            var app = new AppData
+            {
+                StoreDataId = user.StoreId,
+                Name = "test",
+                AppType = PointOfSaleAppType.AppType
+            };
+            app.SetSettings(new PointOfSaleSettings { FormId = formData.Id });
+            await appService.UpdateOrCreateApp(app);
+
+            var pos = user.GetController<UIPointOfSaleController>();
+            pos.HttpContext.Request.Form = new FormCollection(new Dictionary<string, StringValues>());
+            pos.ModelState.AddModelError("name", "Invalid");
+            var result = await pos.POSFormSubmit(app.Id, new FormViewModel
+            {
+                AspController = "UIInvoice",
+                AspAction = "Checkout",
+                RouteParameters = new Dictionary<string, string> { { "invoiceId", "attacker-controlled" } },
+                FormParameterPrefix = "form_"
+            }, PosViewType.Cart);
+
+            var vm = Assert.IsType<FormViewModel>(Assert.IsType<ViewResult>(result).Model);
+            Assert.Equal("UIPointOfSale", vm.AspController);
+            Assert.Equal(nameof(UIPointOfSaleController.POSFormSubmit), vm.AspAction);
+            Assert.Equal(2, vm.RouteParameters.Count);
+            Assert.Equal(app.Id, vm.RouteParameters["appId"]);
+            Assert.Equal(nameof(PosViewType.Cart), vm.RouteParameters["viewType"]);
         }
 
         private async Task<(string invoiceId, string error)> PosJsonRequest(ServerTester tester, string appId, string query)

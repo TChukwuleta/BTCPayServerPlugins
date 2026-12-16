@@ -195,6 +195,10 @@ h2 .icon.icon-info {
 #mainContent section p {
     max-width: 46em;
 }
+/* Header subtitle spans its column; a button (when present) constrains it, not a fixed cap */
+#mainContent .sticky-header p {
+    max-width: none;
+}
 
 /* Invoices */
 .invoice-details-row {
@@ -309,10 +313,47 @@ h2 .icon.icon-info {
         page-break-inside: avoid;
     }
     .actions-col,
-    .sticky-header > div:last-child,
+    .sticky-header > div:last-child:not(:first-child),
     .sticky-header > .btn:last-child {
         display: none;
     }
+}
+
+/* Settings section containers (see issue #6901) */
+.settings-section__heading {
+    margin-top: var(--btcpay-space-l);
+    margin-bottom: var(--btcpay-space-m);
+    scroll-margin-top: calc(var(--sticky-header-height) + var(--btcpay-space-s));
+}
+/* The first heading sits tighter under the page's sticky header */
+.settings-section__heading:first-of-type {
+    margin-top: var(--btcpay-space-s);
+}
+/* …unless it follows a headingless section, then keep the full top margin */
+.settings-section__heading.settings-section__heading--spaced {
+    margin-top: var(--btcpay-space-l);
+}
+.settings-section {
+    border-radius: var(--btcpay-border-radius-l);
+    background: var(--btcpay-bg-tile);
+    padding: var(--btcpay-space-l);
+}
+/* A short description under a section heading: half the usual gap above and below */
+.settings-section__heading--described {
+    margin-bottom: calc(0.5 * var(--btcpay-space-m));
+}
+.settings-section__description {
+    margin-bottom: calc(0.5 * var(--btcpay-space-m));
+}
+/* Sub-heading inside a section: one ladder step below the section heading */
+.settings-section__subheading {
+    font-size: var(--btcpay-font-size-l);
+}
+/* A table trims the section's extra vertical padding to half.
+   Scoped under .settings-section to out-specify `main [class*='table-responsive']`. */
+.settings-section .settings-section__table {
+    margin-top: calc(-0.5 * var(--btcpay-space-l));
+    margin-bottom: calc(-0.5 * var(--btcpay-space-l));
 }
 
 /* Richtext editor */
@@ -1192,6 +1233,100 @@ input.ts-wrapper.form-control:not(.ts-hidden-accessible,.ts-inline) {
 }
 .actions-col {
     text-align: right;
+}
+
+/* Column customization */
+#ColumnsDropdownToggle {
+    /* Square icon button whose size equals the standard button height, so it lines up with the sibling filter buttons. */
+    --wallet-columns-btn-size: calc(var(--btcpay-btn-font-size) * var(--btcpay-btn-line-height) + 2 * var(--btcpay-btn-padding-y) + 2 * var(--btcpay-btn-border-width));
+
+    flex: 0 0 auto;
+    min-width: 0;
+    width: var(--wallet-columns-btn-size);
+    height: var(--wallet-columns-btn-size);
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+#ColumnsDropdownToggle .icon {
+    /* Neutralize the icon+text balancing margin so the lone icon is truly centered. */
+    margin-left: 0;
+}
+.wallet-columns__menu {
+    min-width: 15rem;
+    padding: var(--btcpay-space-s) 0;
+}
+.wallet-columns__hint {
+    padding: 0 var(--btcpay-space-m) var(--btcpay-space-s);
+    font-size: var(--btcpay-font-size-s);
+}
+.wallet-columns__list {
+    max-height: 20rem;
+    overflow-y: auto;
+}
+.wallet-columns__item {
+    display: flex;
+    align-items: center;
+    gap: var(--btcpay-space-s);
+    padding: var(--btcpay-space-xs) var(--btcpay-space-m);
+    cursor: grab;
+}
+/* Only on devices with a real hovering pointer — otherwise the highlight sticks after a tap on touch. */
+@media (hover: hover) and (pointer: fine) {
+    .wallet-columns__item:hover {
+        background-color: var(--btcpay-neutral-200);
+    }
+}
+.wallet-columns__item--dragging {
+    /* No browser drag-ghost with Pointer Events, so the row itself follows the
+       pointer (via transform) and is lifted above its siblings to make the move obvious. */
+    background-color: var(--btcpay-neutral-200);
+    border-radius: var(--btcpay-border-radius);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, .18);
+    position: relative;
+    z-index: 2;
+    cursor: grabbing;
+    user-select: none;
+    will-change: transform;
+}
+.wallet-columns__handle {
+    display: inline-flex;
+    padding: 0;
+    background: none;
+    border: 0;
+    color: var(--btcpay-body-text-muted);
+    cursor: grab;
+    /* Let pointer-based dragging start on touch without the browser scrolling instead. */
+    touch-action: none;
+}
+.wallet-columns__item .form-check {
+    flex: 1 1 auto;
+    margin-bottom: 0;
+}
+.wallet-columns__reset {
+    padding: var(--btcpay-space-xs) var(--btcpay-space-m) 0;
+    text-decoration: none;
+}
+/* Roomier rows and ~44px tap targets on touch devices, without changing the
+   compact desktop layout. */
+@media (pointer: coarse) {
+    .wallet-columns__item {
+        min-height: 3rem;
+        padding-top: var(--btcpay-space-s);
+        padding-bottom: var(--btcpay-space-s);
+    }
+    .wallet-columns__handle {
+        /* Fill the row height so the grab area is tall without overhanging into neighbours. */
+        align-self: stretch;
+        min-width: 2.75rem;
+        align-items: center;
+        justify-content: center;
+    }
+    .wallet-columns__item .form-check-label {
+        display: inline-block;
+        padding: var(--btcpay-space-xs) 0;
+    }
 }
 
 /* Mass Actions */

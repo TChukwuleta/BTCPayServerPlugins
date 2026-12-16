@@ -22,6 +22,7 @@ using BTCPayServer.Forms.Models;
 using BTCPayServer.ModelBinders;
 using BTCPayServer.Models;
 using BTCPayServer.Plugins.PointOfSale.Models;
+using BTCPayServer.Security.Greenfield;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Apps;
 using BTCPayServer.Services.Invoices;
@@ -58,6 +59,7 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
             IRateLimitService rateLimitService,
             IAuthorizationService authorizationService,
             HtmlSanitizer htmlSanitizer,
+            RichTextHtmlSanitizer richTextHtmlSanitizer,
             Safe safe)
         {
             _currencies = currencies;
@@ -70,6 +72,7 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
             _rateLimitService = rateLimitService;
             _authorizationService = authorizationService;
             _htmlSanitizer = htmlSanitizer;
+            _richTextHtmlSanitizer = richTextHtmlSanitizer;
             _safe = safe;
             StringLocalizer = stringLocalizer;
             FormDataService = formDataService;
@@ -85,6 +88,7 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
         private readonly IRateLimitService _rateLimitService;
         private readonly IAuthorizationService _authorizationService;
         private readonly HtmlSanitizer _htmlSanitizer;
+        private readonly RichTextHtmlSanitizer _richTextHtmlSanitizer;
         private readonly Safe _safe;
         public FormDataService FormDataService { get; }
         public IStringLocalizer StringLocalizer { get; }
@@ -94,16 +98,22 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
         [HttpGet("/apps/{appId}/pos/{viewType?}")]
         [DomainMappingConstraint(PointOfSaleAppType.AppType)]
         [XFrameOptions(XFrameOptionsAttribute.XFrameOptions.Unset)]
+        [Storefront]
         public async Task<IActionResult> ViewPointOfSale(string appId, PosViewType? viewType = null)
         {
             var app = await _appService.GetApp(appId, PointOfSaleAppType.AppType);
             if (app == null)
                 return NotFound();
             var settings = app.GetSettings<PointOfSaleSettings>();
+            // Older apps may have longer labels that would be rendered once per item.
+            settings.ButtonText = settings.ButtonText.Truncate(PointOfSaleSettings.MaxButtonTextLength);
+            settings.CustomButtonText = settings.CustomButtonText.Truncate(PointOfSaleSettings.MaxButtonTextLength);
             var numberFormatInfo = _appService.Currencies.GetNumberFormatInfo(settings.Currency) ??
                                    _appService.Currencies.GetNumberFormatInfo("USD");
             double step = Math.Pow(10, -numberFormatInfo.CurrencyDecimalDigits);
             viewType ??= settings.EnableShoppingCart ? PosViewType.Cart : settings.DefaultView;
+            if (viewType is PosViewType.Print && !string.IsNullOrEmpty(settings.FormId))
+                return NotFound();
             var store = await _appService.GetStore(app);
             var storeBlob = store.GetStoreBlob();
             var storeBranding = await StoreBrandingViewModel.CreateAsync(Request, _uriResolver, storeBlob);
@@ -142,9 +152,8 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                 TaxIncludedInPrice = settings.TaxIncludedInPrice,
                 AppId = appId,
                 StoreId = store.Id,
-                HtmlLang = settings.HtmlLang,
                 HtmlMetaTags= settings.HtmlMetaTags,
-                Description = settings.Description,
+                Description = _richTextHtmlSanitizer.Sanitize(settings.Description ?? ""),
                 NotAvailable = StringLocalizer["Not available in Keypad POS"].Value
             });
         }
@@ -170,7 +179,16 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
             vm.ButtonText = string.IsNullOrEmpty(vm.BuyButtonText)
                 ? vm.PriceType == AppItemPriceType.Topup ? settings.CustomButtonText : settings.ButtonText
                 : vm.BuyButtonText;
-            vm.ButtonText = vm.ButtonText.Replace("{0}", vm.PriceFormatted).Replace("{Price}", vm.PriceFormatted);
+            var buttonTextTemplate = new TextTemplate(vm.ButtonText)
+            {
+                NotFoundReplacement = path => $"{{{path}}}",
+                ParsingErrorReplacement = path => $"{{{path}}}"
+            };
+            vm.ButtonText = buttonTextTemplate.Render(new JObject
+            {
+                ["0"] = vm.PriceFormatted,
+                ["Price"] = vm.PriceFormatted
+            });
             vm.InStock = vm.Inventory is null or > 0;
             return vm;
         }
@@ -183,12 +201,15 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
             return item.PriceType == AppItemPriceType.Minimum ? $"{formatted} minimum" : formatted;
         }
 
+        private const int MaxOrderLines = 500;
+
         [HttpPost("/")]
         [HttpPost("/apps/{appId}/pos/{viewType?}")]
         [IgnoreAntiforgeryToken]
         [EnableCors(CorsPolicies.All)]
         [DomainMappingConstraint(PointOfSaleAppType.AppType)]
         [XFrameOptions(XFrameOptionsAttribute.XFrameOptions.Unset)]
+        [Storefront]
         public async Task<IActionResult> ViewPointOfSale(string appId,
                                                         PosViewType? viewType = null,
                                                         [ModelBinder(typeof(InvariantDecimalModelBinder))] decimal? amount = null,
@@ -197,7 +218,6 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                                                         [ModelBinder(typeof(InvariantDecimalModelBinder))] decimal? customAmount = null,
                                                         string email = null,
                                                         string orderId = null,
-                                                        string notificationUrl = null,
                                                         string redirectUrl = null,
                                                         string choiceKey = null,
                                                         string posData = null,
@@ -229,15 +249,35 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                     ? Json(new { error = StringLocalizer["App not found"].Value })
                     : NotFound();
 
-            // not allowing negative tips or discounts
-            if (tip < 0 || discount < 0)
-                return Error(StringLocalizer["Negative tip or discount is not allowed"].Value);
+            // Clamp untrusted public inputs to the same bounds enforced by the UI.
+            if (tip < 0)
+                tip = 0;
+            if (discount < 0)
+                discount = 0;
+            if (amount < 0)
+                amount = 0;
+            if (customAmount < 0)
+                customAmount = 0;
 
-            if (string.IsNullOrEmpty(choiceKey) && (amount < 0 || customAmount < 0))
-                return Error(StringLocalizer["Negative amount is not allowed"].Value);
+            if (email?.Length > LengthLimits.MaxEmailLength ||
+                orderId?.Length > LengthLimits.MaxOrderIdLength ||
+                redirectUrl?.Length > LengthLimits.MaxUrlLength ||
+                posData?.Length > LengthLimits.MaxCheckoutJsonLength ||
+                formResponse?.Length > LengthLimits.MaxCheckoutJsonLength)
+                return Error(StringLocalizer["The order details are too long"]);
 
             var settings = app.GetSettings<PointOfSaleSettings>();
             settings.DefaultView = settings.EnableShoppingCart ? PosViewType.Cart : settings.DefaultView;
+
+            if (!settings.ShowDiscount)
+                discount = 0;
+            if (!settings.EnableTips)
+                tip = 0;
+            if (!settings.ShowCustomAmount)
+                customAmount = 0;
+            if (discount > 100)
+                discount = 100;
+
             var currentView = viewType ?? settings.DefaultView;
             if (string.IsNullOrEmpty(choiceKey) && !settings.ShowCustomAmount &&
                 currentView != PosViewType.Cart && currentView != PosViewType.Light)
@@ -255,6 +295,18 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
             }
 
             jposData.Cart ??= [];
+            if (jposData.Cart.Length + (jposData.Amounts?.Length ?? 0) > MaxOrderLines)
+                return Error(StringLocalizer["An order can't have more than {0} lines", MaxOrderLines]);
+            if (jposData.Amounts is not null)
+                jposData.Amounts = jposData.Amounts.Select(a => Math.Max(0, a)).ToArray();
+            foreach (var cartItem in jposData.Cart)
+            {
+                cartItem.Count = Math.Max(1, cartItem.Count);
+                cartItem.Price = Math.Clamp(cartItem.Price, 0, GreenfieldConstants.MaxAmount);
+            }
+            if (jposData.Cart.Any(cartItem => string.IsNullOrEmpty(cartItem.Id)))
+                return NotFound();
+            var requestedQuantities = jposData.Cart.GroupBy(item => item.Id).ToDictionary(group => group.Key, group => group.Sum(item => (long)item.Count));
 
             if (currentView is PosViewType.Print)
                 return NotFound();
@@ -277,10 +329,10 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                 var itemChoice = choices.FirstOrDefault(item => item.Id == cartItem.Id);
                 if (itemChoice == null)
                     return NotFound();
-                selectedChoices.Add(itemChoice);
                 if (itemChoice.Inventory is <= 0 ||
-                    itemChoice.Inventory is { } inv && inv < cartItem.Count)
+                    itemChoice.Inventory is { } inv && inv < requestedQuantities[cartItem.Id])
                     return Error(StringLocalizer["Inventory for {0} exhausted: {1} available", itemChoice.Title, itemChoice.Inventory]);
+                selectedChoices.Add(itemChoice);
 
                 if (itemChoice.PriceType is not AppItemPriceType.Topup)
                 {
@@ -302,15 +354,14 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
             var storeBlob = store.GetStoreBlob();
             var posFormId = settings.FormId;
 
-            // skip forms feature for JSON requests (from the app)
-            var formData = wantsJson ? null : await FormDataService.GetForm(posFormId);
+            var formData = await FormDataService.GetCheckoutForm(app.StoreDataId, posFormId);
             JObject formResponseJObject = null;
             switch (formData)
             {
                 case null:
                     break;
                 case not null:
-                    if (formResponse is null)
+                    if (formResponse is null && !wantsJson)
                     {
                         var vm = new PostRedirectViewModel
                         {
@@ -329,12 +380,6 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                     formResponseJObject = TryParseJObject(formResponse) ?? new JObject();
                     var form = Form.Parse(formData.Config);
                     FormDataService.SetValues(form, formResponseJObject);
-                    if (!FormDataService.Validate(form, ModelState))
-                    {
-                        //someone tried to bypass validation
-                        return RedirectToAction(nameof(ViewPointOfSale), new { appId, viewType });
-                    }
-
                     var amtField = form.GetFieldByFullName($"{FormDataService.InvoiceParameterPrefix}amount");
                     if (amtField is null)
                     {
@@ -348,21 +393,36 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                     }
                     var originalAmount = order.Calculate().PriceTaxExcluded;
                     amtField.Value = originalAmount.ToString(CultureInfo.InvariantCulture);
+                    if (!FormDataService.Validate(form, ModelState))
+                    {
+                        //someone tried to bypass validation
+                        return wantsJson
+                            ? Error(StringLocalizer["The form data is missing or invalid"].Value)
+                            : RedirectToAction(nameof(ViewPointOfSale), new { appId, viewType });
+                    }
                     formResponseJObject = FormDataService.GetValues(form);
 
-                    var invoiceRequest = FormDataService.GenerateInvoiceParametersFromForm(form);
-                    // If the form has an amount field, we compute the difference from the original POS order amount, and add it as a line item
-                    if (invoiceRequest.Amount is not null && originalAmount != invoiceRequest.Amount.Value )
+                    try
                     {
-                        var diff = invoiceRequest.Amount.Value - originalAmount;
-                        order.AddLine(new("", 1, diff, settings.DefaultTaxRate, false));
+                        var invoiceRequest = FormDataService.GenerateInvoiceParametersFromForm(form);
+                        // If the form has an amount field, we compute the difference from the original POS order amount, and add it as a line item
+                        if (invoiceRequest.Amount is not null && originalAmount != invoiceRequest.Amount.Value )
+                        {
+                            var diff = invoiceRequest.Amount.Value - originalAmount;
+                            order.AddLine(new("", 1, diff, settings.DefaultTaxRate, false));
+                        }
+                    }
+                    catch (FormatException e)
+                    {
+                        return Error(StringLocalizer["Could not generate invoice: {0}", e.Message].Value);
                     }
                     break;
             }
 
-            var summary = order.Calculate();
             var isTopup = currentView == PosViewType.Static &&
-                          selectedChoices.Any(c => c.PriceType == AppItemPriceType.Topup);
+                          selectedChoices is [{ PriceType: AppItemPriceType.Topup }] &&
+                          order.ItemLines is [{ Count: 1 }];
+            var summary = isTopup ? new PoSOrder.OrderSummary() : order.Calculate();
 
             var receiptData = PosReceiptData.Create(isTopup, selectedChoices, jposData, order, summary, settings.Currency, _displayFormatter);
             if (!isTopup && summary.PriceTaxIncludedWithTips <= 0m && settings.DisableZeroAmountInvoice is true)
@@ -399,13 +459,12 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                     new List<string> { AppService.GetAppInternalTag(appId) },
                     cancellationToken, entity =>
                     {
-                        entity.NotificationURLTemplate =
-                            string.IsNullOrEmpty(notificationUrl) ? settings.NotificationUrl : notificationUrl;
+                        entity.NotificationURLTemplate = settings.NotificationUrl;
                         entity.FullNotifications = true;
                         entity.ExtendedNotifications = true;
                         if (formResponseJObject is not null)
                         {
-                            var meta = entity.Metadata.ToJObject(); 
+                            var meta = entity.Metadata.ToJObject();
                             meta.Merge(formResponseJObject);
                             entity.Metadata = InvoiceMetadata.FromJObject(meta);
                         }
@@ -415,14 +474,14 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                     return Json(data);
                 if (!isTopup && summary.PriceTaxIncludedWithTips is 0 && storeBlob.ReceiptOptions?.Enabled is true)
                     return RedirectToAction(nameof(UIInvoiceController.InvoiceReceipt), "UIInvoice", data);
-                return RedirectToAction(nameof(UIInvoiceController.Checkout), "UIInvoice", data);
+                return this.RedirectToInvoiceCheckout(invoice.Id);
             }
             catch (BitpayHttpException e)
             {
                 if (wantsJson) return Json(new { error = e.Message });
                 TempData.SetStatusMessageModel(new StatusMessageModel
                 {
-                    Html = e.Message.Replace("\n", "<br />", StringComparison.OrdinalIgnoreCase),
+                    Message = e.Message,
                     Severity = StatusMessageModel.StatusSeverity.Error,
                     AllowDismiss = true
                 });
@@ -431,15 +490,21 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
         }
 
         private async Task<bool> Throttle(string appId) =>
-            !(await _authorizationService.AuthorizeAsync(HttpContext.User, appId, Policies.CanViewInvoices)).Succeeded &&
+            !await CanViewInvoices(appId) &&
             HttpContext.Connection is { RemoteIpAddress: { } addr } &&
             !await _rateLimitService.Throttle(ZoneLimits.PublicInvoices, addr.ToString(), HttpContext.RequestAborted);
+
+        // The permission is on the app's store. Anonymous callers never have it, so they skip the app lookup.
+        private async Task<bool> CanViewInvoices(string appId) =>
+            HttpContext.User.Identity?.IsAuthenticated is true &&
+            await _appService.GetApp(appId, PointOfSaleAppType.AppType) is { } app &&
+            (await _authorizationService.AuthorizeAsync(HttpContext.User, app.StoreDataId, Policies.CanViewInvoices)).Succeeded;
 
         private JObject TryParseJObject(string posData)
         {
             try
             {
-                return JObject.Parse(posData);
+                return JsonParser.ParseObject(posData);
             }
             catch
             {
@@ -450,6 +515,7 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
         [HttpPost("/apps/{appId}/pos/form/{viewType?}")]
         [IgnoreAntiforgeryToken]
         [XFrameOptions(XFrameOptionsAttribute.XFrameOptions.Unset)]
+        [Storefront]
         public async Task<IActionResult> POSForm(string appId, PosViewType? viewType = null)
         {
             var app = await _appService.GetApp(appId, PointOfSaleAppType.AppType);
@@ -457,7 +523,7 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                 return NotFound();
 
             var settings = app.GetSettings<PointOfSaleSettings>();
-            var formData = await FormDataService.GetForm(settings.FormId);
+            var formData = await FormDataService.GetCheckoutForm(app.StoreDataId, settings.FormId);
             if (formData is null)
             {
                 return RedirectToAction(nameof(ViewPointOfSale), new { appId, viewType });
@@ -495,6 +561,7 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
         [HttpPost("/apps/{appId}/pos/form/submit/{viewType?}")]
         [IgnoreAntiforgeryToken]
         [XFrameOptions(XFrameOptionsAttribute.XFrameOptions.Unset)]
+        [Storefront]
         public async Task<IActionResult> POSFormSubmit(string appId, FormViewModel viewModel, PosViewType? viewType = null)
         {
             var app = await _appService.GetApp(appId, PointOfSaleAppType.AppType);
@@ -502,7 +569,7 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                 return NotFound();
 
             var settings = app.GetSettings<PointOfSaleSettings>();
-            var formData = await FormDataService.GetForm(settings.FormId);
+            var formData = await FormDataService.GetCheckoutForm(app.StoreDataId, settings.FormId);
             if (formData is null)
             {
                 return RedirectToAction(nameof(ViewPointOfSale), new { appId, viewType });
@@ -535,6 +602,11 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
             var store = await _appService.GetStore(app);
             var storeBlob = store.GetStoreBlob();
 
+            viewModel.AspController = nameof(UIPointOfSaleController).TrimEnd("Controller", StringComparison.InvariantCulture);
+            viewModel.AspAction = nameof(POSFormSubmit);
+            viewModel.RouteParameters = new Dictionary<string, string> { { "appId", appId } };
+            if (viewType.HasValue)
+                viewModel.RouteParameters.Add("viewType", viewType.Value.ToString());
             viewModel.FormName = formData.Name;
             viewModel.Form = form;
             viewModel.FormParameters = formParameters;
@@ -602,7 +674,6 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                 CustomButtonText = settings.CustomButtonText ?? PointOfSaleSettings.CUSTOM_BUTTON_TEXT_DEF,
                 CustomTipText = settings.CustomTipText ?? PointOfSaleSettings.CUSTOM_TIP_TEXT_DEF,
                 CustomTipPercentages = settings.CustomTipPercentages != null ? string.Join(",", settings.CustomTipPercentages) : string.Join(",", PointOfSaleSettings.CUSTOM_TIP_PERCENTAGES_DEF),
-                HtmlLang = settings.HtmlLang,
                 HtmlMetaTags= settings.HtmlMetaTags,
                 Description = settings.Description,
                 NotificationUrl = settings.NotificationUrl,
@@ -623,7 +694,6 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                     builder.AppendLine($"  <input type=\"hidden\" name=\"amount\" value=\"100\" />");
                     builder.AppendLine($"  <input type=\"hidden\" name=\"email\" value=\"customer@example.com\" />");
                     builder.AppendLine($"  <input type=\"hidden\" name=\"orderId\" value=\"CustomOrderId\" />");
-                    builder.AppendLine($"  <input type=\"hidden\" name=\"notificationUrl\" value=\"https://example.com/callbacks\" />");
                     builder.AppendLine($"  <input type=\"hidden\" name=\"redirectUrl\" value=\"https://example.com/thanksyou\" />");
                     builder.AppendLine($"  <button type=\"submit\">Buy now</button>");
                     builder.AppendLine($"</form>");
@@ -636,7 +706,6 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                     builder.AppendLine(CultureInfo.InvariantCulture, $"<form method=\"POST\" action=\"{encoder.Encode(appUrl)}\">");
                     builder.AppendLine($"  <input type=\"hidden\" name=\"email\" value=\"customer@example.com\" />");
                     builder.AppendLine($"  <input type=\"hidden\" name=\"orderId\" value=\"CustomOrderId\" />");
-                    builder.AppendLine($"  <input type=\"hidden\" name=\"notificationUrl\" value=\"https://example.com/callbacks\" />");
                     builder.AppendLine($"  <input type=\"hidden\" name=\"redirectUrl\" value=\"https://example.com/thanksyou\" />");
                     builder.AppendLine(CultureInfo.InvariantCulture, $"  <button type=\"submit\" name=\"choiceKey\" value=\"{items[0].Id}\">Buy now</button>");
                     builder.AppendLine($"</form>");
@@ -661,6 +730,7 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                 return NotFound();
 
             vm.Id = app.Id;
+            vm.StoreId = app.StoreDataId;
             if (!ModelState.IsValid)
                 return View("/Plugins/PointOfSale/Views/UpdatePointOfSale.cshtml", vm);
 
@@ -702,7 +772,6 @@ namespace BTCPayServer.Plugins.PointOfSale.Controllers
                 CustomTipPercentages = ListSplit(vm.CustomTipPercentages),
                 NotificationUrl = vm.NotificationUrl,
                 RedirectUrl = vm.RedirectUrl,
-                HtmlLang = vm.HtmlLang,
                 HtmlMetaTags = _safe.RawMeta(vm.HtmlMetaTags, out bool wasHtmlModified),
                 Description = vm.Description,
                 DisableZeroAmountInvoice = vm.DisableZeroAmountInvoice,

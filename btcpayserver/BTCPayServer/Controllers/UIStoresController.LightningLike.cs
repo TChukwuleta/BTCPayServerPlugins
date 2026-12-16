@@ -137,6 +137,7 @@ public partial class UIStoresController
         var store = HttpContext.GetStoreDataOrNull();
         if (store == null)
             return NotFound();
+        vm.StoreId = store.Id;
 
         var network = _explorerProvider.GetNetwork(vm.CryptoCode);
         var oldConf = _handlers.GetLightningConfig(store, network);
@@ -170,12 +171,13 @@ public partial class UIStoresController
 
         var handler = (LightningLikePaymentHandler)_handlers[paymentMethodId];
         var ctx = new PaymentMethodConfigValidationContext(_authorizationService, ModelState,
-            JToken.FromObject(paymentMethod, handler.Serializer), User, oldConf is null ? null : JToken.FromObject(oldConf, handler.Serializer));
+            JToken.FromObject(paymentMethod, handler.Serializer), User, oldConf is null ? null : JToken.FromObject(oldConf, handler.Serializer), store);
         await handler.ValidatePaymentMethodConfig(ctx);
         if (ctx.MissingPermission is not null)
             ModelState.AddModelError(nameof(vm.ConnectionString), StringLocalizer["You do not have the permissions to change this settings"]);
         if (!ModelState.IsValid)
             return View(vm);
+        paymentMethod = handler.ParsePaymentMethodConfig(ctx.Config);
 
         switch (command)
         {
@@ -201,7 +203,7 @@ public partial class UIStoresController
                     if (!vm.SkipPortTest && hasPublicAddress)
                     {
                         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                        await handler.TestConnection(info.First(), cts.Token);
+                        await handler.TestConnection(info.First(), paymentMethod.IsUnsafeConnectionAllowed(), cts.Token);
                     }
                     TempData[WellKnownTempData.SuccessMessage] = StringLocalizer["Connection to the Lightning node successful."].Value + " " +
                         (hasPublicAddress
@@ -271,6 +273,7 @@ public partial class UIStoresController
         var store = HttpContext.GetStoreDataOrNull();
         if (store == null)
             return NotFound();
+        vm.StoreId = store.Id;
 
         if (vm.CryptoCode == null)
         {
@@ -366,13 +369,14 @@ public partial class UIStoresController
 
         if (existing.GetExternalLightningUrl() is { } connectionString)
         {
-            return _lightningClientFactory.Create(connectionString, network);
+            return _lightningClientFactory.Create(connectionString, network,
+                existing.IsUnsafeConnectionAllowed());
         }
         if (existing.IsInternalNode && _lightningNetworkOptions.InternalLightningByCryptoCode.TryGetValue(cryptoCode, out var internalLightningNode))
         {
             var result = await _authorizationService.AuthorizeAsync(HttpContext.User, null,
                 new PolicyRequirement(Policies.CanUseInternalLightningNode));
-            return result.Succeeded ? internalLightningNode : null;
+            return result.Succeeded ? _lightningClientFactory.Create(internalLightningNode, network, true) : null;
         }
 
         return null;

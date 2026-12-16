@@ -96,13 +96,14 @@ public class StoreLightningBalance(
 
         if (existing.GetExternalLightningUrl() is { } connectionString)
         {
-            return lightningClientFactory.Create(connectionString, network);
+            return lightningClientFactory.Create(connectionString, network,
+                existing.IsUnsafeConnectionAllowed());
         }
         if (existing.IsInternalNode && lightningNetworkOptions.Value.InternalLightningByCryptoCode.TryGetValue(cryptoCode, out var internalLightningNode))
         {
             var result = await authorizationService.AuthorizeAsync(HttpContext.User, null,
                 new PolicyRequirement(Policies.CanUseInternalLightningNode));
-            return result.Succeeded ? internalLightningNode : null;
+            return result.Succeeded ? lightningClientFactory.Create(internalLightningNode, network, true) : null;
         }
 
         return null;

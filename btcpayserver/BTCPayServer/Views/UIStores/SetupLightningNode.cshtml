@@ -1,3 +1,4 @@
+@using BTCPayServer.Client
 @model LightningNodeViewModel
 @{
     Layout = "~/Plugins/Wallets/Views/UIStoreOnChainWallets/_LayoutWalletSetup.cshtml";
@@ -183,9 +184,6 @@
                                 <li>
                                     <code><b>type=</b>lnd-rest;<b>server=</b>https://mylnd:8080/;<b>macaroon=</b>abef263adfe...</code>
                                 </li>
-                                <li>
-                                    <code><b>type=</b>lnd-rest;<b>server=</b>https://mylnd:8080/;<b>macaroon=</b>abef263adfe...;<b>certthumbprint=</b>abef263adfe...</code>
-                                </li>
                             </ul>
                             <p>
                                 <span html-translate="true">For the macaroon options you need to provide a macaroon with the <code>invoices:write</code> permission (e.g. <code>invoice.macaroon</code>. If you want to display the node connection details, it also needs the <code>info:read</code> permission.</span>
@@ -198,13 +196,10 @@
                             <p class="mb-2" html-translate="true">The <code>macaroon</code> parameter expects the HEX value, it can be obtained using this
                                 command:</p>
                             <pre class="mb-4">xxd -p -c 256 /root/.lnd/data/chain/bitcoin/mainnet/invoice.macaroon | tr -d '\n'</pre>
-                            <p class="mb-2" html-translate="true">
-                                You can omit <code>certthumbprint</code> if the certificate is trusted by your machine. The <code>certthumbprint</code> can be
-                                obtained using this command:
-                            </p>
-                            <pre class="mb-4">openssl x509 -noout -fingerprint -sha256 -in /root/.lnd/tls.cert | sed -e 's/.*=//;s/://g'</pre>
-                            <p class="mb-0" html-translate="true">If your LND REST server is using HTTP or HTTPS with an untrusted certificate, you can set
-                                <code>allowinsecure=true</code> as a fallback.</p>
+                            <div permission="@Policies.CanModifyServerSettings">
+                                <p class="mb-2" html-translate="true">For a self-signed certificate on a direct HTTPS connection, a server administrator can append <code>;certthumbprint=</code> followed by the SHA256 fingerprint of the LND certificate. Run this command on the LND node:</p>
+                                <pre class="mb-0">openssl x509 -noout -fingerprint -sha256 -in /root/.lnd/tls.cert | cut -d= -f2</pre>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -219,18 +214,9 @@
                     <div id="CustomNodeLNDhubContent" class="accordion-collapse collapse" aria-labelledby="CustomNodeLNDhubHeader"
                          data-bs-parent="#CustomNodeSupport">
                         <div class="accordion-body">
-                            <ul class="pb-2">
-                                <li>
-                                    <code><b>type=</b>lndhub;<b>server=</b>https://login:password@lndhub.io</code>
-                                </li>
-                            </ul>
-                            <p class="my-2" html-translate="true">The credentials and server address are shown as a <code>lndhub://</code> URL on the
-                                "Export/Backup" screen in BlueWallet.</p>
-                            <p html-translate="true">You can also use this LNDhub-URL as the connection string and BTCPay Server converts it into the expected
-                                <code>type=lndhub</code> connection string format:</p>
                             <ul class="mb-0">
                                 <li>
-                                    <code>lndhub://<b>login</b>:<b>password</b>@@<b>https://lndhub.io</b></code>
+                                    <code><b>type=</b>lndhub;<b>server=</b>https://login:password@lndhub.io</code>
                                 </li>
                             </ul>
                         </div>

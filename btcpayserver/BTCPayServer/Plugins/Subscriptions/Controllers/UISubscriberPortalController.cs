@@ -9,6 +9,7 @@ using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Data.Subscriptions;
+using BTCPayServer.Filters;
 using BTCPayServer.Models;
 using BTCPayServer.Services;
 using BTCPayServer.Views.UIStoreMembership;
@@ -23,6 +24,7 @@ using static BTCPayServer.Plugins.Subscriptions.SubscriptionHostedService;
 namespace BTCPayServer.Plugins.Subscriptions.Controllers;
 
 [AllowAnonymous]
+[Storefront]
 [Area(SubscriptionsPlugin.Area)]
 [Route("subscriber-portal/{portalSessionId}")]
 public class UISubscriberPortalController(
@@ -34,12 +36,12 @@ public class UISubscriberPortalController(
     UriResolver uriResolver) : UISubscriptionControllerBase(dbContextFactory, linkGenerator, stringLocalizer, subsService)
 {
     [HttpGet]
-    public async Task<IActionResult> SubscriberPortal(string portalSessionId, string? checkoutPlanId = null, string? anchor = null, CancellationToken cancellationToken = default)
+    public async Task<IActionResult> SubscriberPortal(string portalSessionId, string? planCheckoutId = null, string? anchor = null, CancellationToken cancellationToken = default)
     {
         await using var ctx = DbContextFactory.CreateContext();
-        if (checkoutPlanId is not null)
+        if (planCheckoutId is not null)
         {
-            var checkout = await ctx.PlanCheckouts.GetCheckout(checkoutPlanId);
+            var checkout = await ctx.PlanCheckouts.GetCheckout(planCheckoutId);
 
             var message = checkout switch
             {
@@ -98,6 +100,7 @@ public class UISubscriberPortalController(
         var creditHist = await ctx.SubscriberCreditHistory
             .Where(s => s.SubscriberId == session.SubscriberId && s.Currency == session.Subscriber.Plan.Currency)
             .OrderByDescending(s => s.CreatedAt)
+            .ThenByDescending(s => s.Id)
             .Take(50)
             .ToArrayAsync(cancellationToken);
         foreach (var hist in creditHist)
@@ -153,16 +156,16 @@ public class UISubscriberPortalController(
         return View(vm);
     }
 
-    Regex invoiceIdRegex = new(@"\(Inv: ([^\)]*)\)", RegexOptions.Compiled);
+    private static readonly Regex _invoiceIdRegex = new(@"\(Inv: ([^\)]*)\)", RegexOptions.NonBacktracking);
 
     private string AddInvoiceLink(string desc)
     {
-        var match = invoiceIdRegex.Match(desc);
-        if (!match.Success)
-            return desc;
-        var invoiceId = match.Groups[1].Value;
-        var link = LinkGenerator.ReceiptLink(invoiceId, Request.GetRequestBaseUrl());
-        return invoiceIdRegex.Replace(desc, $"(Inv: <a href=\"{link}\">$1</a>)");
+        return _invoiceIdRegex.Replace(desc, match =>
+        {
+            var invoiceId = match.Groups[1].Value;
+            var link = LinkGenerator.ReceiptLink(invoiceId, Request.GetRequestBaseUrl());
+            return $"(Inv: <a href=\"{HtmlEncoder.Default.Encode(link)}\">{invoiceId}</a>)";
+        });
     }
 
     [HttpPost]

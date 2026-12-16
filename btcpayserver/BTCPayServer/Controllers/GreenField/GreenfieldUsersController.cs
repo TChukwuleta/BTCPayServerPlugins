@@ -17,6 +17,7 @@ using BTCPayServer.Logging;
 using BTCPayServer.Security;
 using BTCPayServer.Security.Greenfield;
 using BTCPayServer.Services;
+using BTCPayServer.Storage.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Cors;
 using Microsoft.AspNetCore.Http;
@@ -44,8 +45,9 @@ namespace BTCPayServer.Controllers.Greenfield
         private readonly BTCPayServerOptions _options;
         private readonly IAuthorizationService _authorizationService;
         private readonly UserService _userService;
+        private readonly BTCPayServerSecurityStampValidator.SecurityStampInvalidator _securityStampInvalidator;
         private readonly UriResolver _uriResolver;
-        private readonly IFileService _fileService;
+        private readonly FileService _fileService;
 
         public GreenfieldUsersController(UserManager<ApplicationUser> userManager,
             RoleManager<IdentityRole> roleManager,
@@ -59,8 +61,9 @@ namespace BTCPayServer.Controllers.Greenfield
             IAuthorizationService authorizationService,
             UserService userService,
             UriResolver uriResolver,
-            IFileService fileService,
-            Logs logs)
+            FileService fileService,
+            Logs logs,
+            BTCPayServerSecurityStampValidator.SecurityStampInvalidator securityStampInvalidator)
         {
             this.Logs = logs;
             _userManager = userManager;
@@ -74,6 +77,7 @@ namespace BTCPayServer.Controllers.Greenfield
             _options = options;
             _authorizationService = authorizationService;
             _userService = userService;
+            _securityStampInvalidator = securityStampInvalidator;
             _uriResolver = uriResolver;
             _fileService = fileService;
         }
@@ -85,7 +89,8 @@ namespace BTCPayServer.Controllers.Greenfield
             var user = await _userManager.FindByIdOrEmail(idOrEmail);
             if (user != null)
             {
-                return Ok(await ForAPI(user));
+                var canManageUsers = (await _authorizationService.AuthorizeAsync(User, null, Policies.CanManageUsers)).Succeeded;
+                return Ok(await ForAPI(user, canManageUsers));
             }
             return this.UserNotFound();
         }
@@ -98,6 +103,10 @@ namespace BTCPayServer.Controllers.Greenfield
             if (user is null)
             {
                 return this.UserNotFound();
+            }
+            if (request.Locked && await _userService.IsUserTheOnlyOneAdmin(new UserService.CanLoginContext(user)))
+            {
+                return this.CreateAPIError(403, "cannot-lock-only-admin", "This is the only enabled administrator and cannot be locked.");
             }
 
             var success = await _userService.SetDisabled(user.Id, request.Locked);
@@ -130,10 +139,11 @@ namespace BTCPayServer.Controllers.Greenfield
         public async Task<ActionResult<ApplicationUserData[]>> GetUsers()
         {
             var usersWithRoles = await _userService.GetUsersWithRoles();
+            var canManageUsers = (await _authorizationService.AuthorizeAsync(User, null, Policies.CanManageUsers)).Succeeded;
             List<ApplicationUserData> users = [];
             foreach (var user in usersWithRoles)
             {
-                users.Add(await UserService.ForAPI<ApplicationUserData>(user.User, user.Roles, _callbackGenerator, _uriResolver, Request));
+                users.Add(await UserService.ForAPI<ApplicationUserData>(user.User, user.Roles, _callbackGenerator, _uriResolver, Request, canManageUsers, user.Disabled));
             }
             return Ok(users);
         }
@@ -143,7 +153,7 @@ namespace BTCPayServer.Controllers.Greenfield
         public async Task<ActionResult<ApplicationUserData>> GetCurrentUser()
         {
             var user = await _userManager.GetUserAsync(User);
-            return await ForAPI(user!);
+            return await ForAPI(user!, true);
         }
 
         [Authorize(Policy = Policies.CanModifyProfile, AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
@@ -158,38 +168,45 @@ namespace BTCPayServer.Controllers.Greenfield
             {
                 ModelState.AddModelError(nameof(request.Email), "Invalid email");
             }
+            if (request.Name?.Length > 50)
+                ModelState.AddModelError(nameof(request.Name), "Name is too long");
+            if (request.ImageUrl?.Length > LengthLimits.MaxUrlLength)
+                ModelState.AddModelError(nameof(request.ImageUrl), "ImageUrl is too long");
 
             bool needUpdate = false;
             var setNewPassword = !string.IsNullOrEmpty(request.NewPassword);
-            if (setNewPassword)
+            var email = user.Email;
+            var setNewEmail = !string.IsNullOrEmpty(request.Email) && request.Email != email && ModelState.IsValid;
+            var currentPasswordValid = (setNewPassword || setNewEmail)
+                                       && await _userManager.CheckPasswordWithLockoutAsync(user, request.CurrentPassword);
+            if ((setNewPassword || setNewEmail) && !currentPasswordValid)
             {
-                if (!await _userManager.CheckPasswordAsync(user, request.CurrentPassword))
+                ModelState.AddModelError(nameof(request.CurrentPassword), "The current password is not correct.");
+            }
+
+            if (setNewPassword && currentPasswordValid && ModelState.IsValid)
+            {
+                var passwordValidation = await _passwordValidator.ValidateAsync(_userManager, user, request.NewPassword);
+                if (passwordValidation.Succeeded)
                 {
-                    ModelState.AddModelError(nameof(request.CurrentPassword), "The current password is not correct.");
+                    var setUserResult = await _userManager.ChangePasswordAsync(user, request.CurrentPassword, request.NewPassword);
+                    if (setUserResult.Succeeded)
+                        _securityStampInvalidator.Invalidate(user.Id);
+                    if (!setUserResult.Succeeded)
+                    {
+                        ModelState.AddModelError(nameof(request.Email), "Unexpected error occurred setting password for user.");
+                    }
                 }
                 else
                 {
-                    var passwordValidation = await _passwordValidator.ValidateAsync(_userManager, user, request.NewPassword);
-                    if (passwordValidation.Succeeded)
+                    foreach (var error in passwordValidation.Errors)
                     {
-                        var setUserResult = await _userManager.ChangePasswordAsync(user, request.CurrentPassword, request.NewPassword);
-                        if (!setUserResult.Succeeded)
-                        {
-                            ModelState.AddModelError(nameof(request.Email), "Unexpected error occurred setting password for user.");
-                        }
-                    }
-                    else
-                    {
-                        foreach (var error in passwordValidation.Errors)
-                        {
-                            ModelState.AddModelError(nameof(request.NewPassword), error.Description);
-                        }
+                        ModelState.AddModelError(nameof(request.NewPassword), error.Description);
                     }
                 }
             }
 
-            var email = user.Email;
-            if (!string.IsNullOrEmpty(request.Email) && request.Email != email)
+            if (setNewEmail && currentPasswordValid && ModelState.IsValid)
             {
                 var setUserResult = await _userManager.SetUserNameAsync(user, request.Email);
                 if (!setUserResult.Succeeded)
@@ -204,6 +221,13 @@ namespace BTCPayServer.Controllers.Greenfield
             }
 
             var blob = user.GetBlob() ?? new();
+            if (request.AllowGreenfieldBasicAuth is { } allowGreenfieldBasicAuth &&
+                allowGreenfieldBasicAuth != blob.AllowGreenfieldBasicAuth)
+            {
+                blob.AllowGreenfieldBasicAuth = allowGreenfieldBasicAuth;
+                needUpdate = true;
+            }
+
             if (request.Name is not null && request.Name != blob.Name)
             {
                 blob.Name = request.Name;
@@ -239,7 +263,7 @@ namespace BTCPayServer.Controllers.Greenfield
             if (!ModelState.IsValid)
                 return this.CreateValidationError(ModelState);
 
-            var model = await ForAPI(user);
+            var model = await ForAPI(user, true);
             return Ok(model);
         }
 
@@ -271,7 +295,7 @@ namespace BTCPayServer.Controllers.Greenfield
                 user.SetBlob(blob);
                 await _userManager.UpdateAsync(user);
                 _eventAggregator.Publish(new UserEvent.Updated(user));
-                var model = await ForAPI(user);
+                var model = await ForAPI(user, true);
                 return Ok(model);
             }
             catch (Exception e)
@@ -310,8 +334,12 @@ namespace BTCPayServer.Controllers.Greenfield
         {
             if (request.Email is null)
                 ModelState.AddModelError(nameof(request.Email), "Email is missing");
-            if (!MailboxAddressValidator.IsMailboxAddress(request.Email))
+            if (request.Email?.Length > LengthLimits.MaxEmailLength || !MailboxAddressValidator.IsMailboxAddress(request.Email))
                 ModelState.AddModelError(nameof(request.Email), "Invalid email");
+            if (request.Name?.Length > 50)
+                ModelState.AddModelError(nameof(request.Name), "Name is too long");
+            if (request.ImageUrl?.Length > LengthLimits.MaxUrlLength)
+                ModelState.AddModelError(nameof(request.ImageUrl), "ImageUrl is too long");
 
             if (!ModelState.IsValid)
                 return this.CreateValidationError(ModelState);
@@ -411,7 +439,7 @@ namespace BTCPayServer.Controllers.Greenfield
                 }
             }
             _eventAggregator.Publish(await UserEvent.Registered.Create(user, await _userManager.GetUserAsync(User), _callbackGenerator, request.SendInvitationEmail is not false));
-            var model = await ForAPI(user);
+            var model = await ForAPI(user, isAdmin || !policies.RequiresConfirmedEmail);
             return CreatedAtAction(string.Empty, model);
         }
 
@@ -445,10 +473,11 @@ namespace BTCPayServer.Controllers.Greenfield
             return Ok();
         }
 
-        private async Task<ApplicationUserData> ForAPI(ApplicationUser data)
+        private async Task<ApplicationUserData> ForAPI(ApplicationUser data, bool includeInvitationUrl)
         {
             var roles = (await _userManager.GetRolesAsync(data)).ToArray();
-            return await UserService.ForAPI<ApplicationUserData>(data, roles, _callbackGenerator, _uriResolver, Request);
+            var disabled = await _userService.IsRestricted(data.Id, UserAccessRestrictionConstants.Administrative);
+            return await UserService.ForAPI<ApplicationUserData>(data, roles, _callbackGenerator, _uriResolver, Request, includeInvitationUrl, disabled);
         }
     }
 }

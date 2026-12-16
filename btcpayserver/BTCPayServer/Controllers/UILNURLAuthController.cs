@@ -5,6 +5,7 @@ using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Client;
 using BTCPayServer.Data;
+using BTCPayServer.Filters;
 using LNURL;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
@@ -18,9 +19,11 @@ using NBitcoin.DataEncoders;
 namespace BTCPayServer
 {
     [Route("lnurlauth")]
+    [DisableableUI]
     [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie, Policy = Policies.CanViewProfile)]
     public class UILNURLAuthController : Controller
     {
+        private const int MaxNameLength = 100;
         private readonly LnurlAuthService _lnurlAuthService;
         private readonly LinkGenerator _linkGenerator;
         private readonly SignInManager<ApplicationUser> _signInManager;
@@ -62,6 +65,9 @@ namespace BTCPayServer
         [HttpGet("register")]
         public async Task<IActionResult> Create(string name)
         {
+            if (name?.Length > MaxNameLength)
+                return BadRequest($"Name must not exceed {MaxNameLength} characters.");
+
             var userId = User.GetId();
             var options = await _lnurlAuthService.RequestCreation(userId);
             if (options is null)
@@ -97,13 +103,20 @@ namespace BTCPayServer
                 return Task.FromResult<IActionResult>(Ok());
             }
 
-            return Task.FromResult<IActionResult>(NotFound());
+            return Task.FromResult<IActionResult>(NoContent());
         }
 
         [HttpGet("register-callback")]
         [AllowAnonymous]
         public async Task<IActionResult> CreateResponse(string userId, string sig, string key, string name)
         {
+            if (name?.Length > MaxNameLength)
+                return BadRequest(new LNUrlStatusResponse
+                {
+                    Reason = $"Name must not exceed {MaxNameLength} characters.",
+                    Status = "ERROR"
+                });
+
             if (await _lnurlAuthService.CompleteCreation(name, userId,
                 ECDSASignature.FromDER(Encoders.Hex.DecodeData(sig)), new PubKey(key)))
             {
@@ -117,13 +130,25 @@ namespace BTCPayServer
             });
         }
 
+        [HttpGet("register/complete")]
+        public IActionResult CreateComplete()
+        {
+            TempData.SetStatusMessageModel(new StatusMessageModel
+            {
+                Severity = StatusMessageModel.StatusSeverity.Success,
+                Message = StringLocalizer["The lightning node will now act as a security device for your account"].Value
+            });
+
+            return RedirectToList();
+        }
+
 
         [HttpGet("login-check")]
         [AllowAnonymous]
         public async Task<IActionResult> LoginCheck()
         {
             var user = await _signInManager.GetTwoFactorAuthenticationUserAsync();
-            return _lnurlAuthService.LoginStore.ContainsKey(user?.Id ?? "") ? Ok() : NotFound();
+            return _lnurlAuthService.LoginStore.ContainsKey(user?.Id ?? "") ? Ok() : NoContent();
         }
 
         [HttpGet("login-callback")]
@@ -143,17 +168,9 @@ namespace BTCPayServer
             });
         }
 
-        public ActionResult RedirectToList(string successMessage = null)
+        [NonAction]
+        public ActionResult RedirectToList()
         {
-            if (successMessage != null)
-            {
-                TempData.SetStatusMessageModel(new StatusMessageModel
-                {
-                    Severity = StatusMessageModel.StatusSeverity.Success,
-                    Html = successMessage
-                });
-            }
-
             return RedirectToAction("TwoFactorAuthentication", "UIManage");
         }
     }

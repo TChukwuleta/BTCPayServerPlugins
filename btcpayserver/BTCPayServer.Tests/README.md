@@ -1,7 +1,7 @@
 # Tooling
 
 This README describe some useful tooling that you may need during development and testing.
-To learn how to get started with your local development environment, read [our documentation](https://docs.btcpayserver.org/Development/LocalDevelopment/).
+To learn how to get started with your local development environment, read [our documentation](https://github.com/btcpayserver/btcpayserver/blob/master/docs/maintainers/local-development.md).
 
 ## How to manually test payments
 
@@ -25,21 +25,6 @@ You can also generate blocks:
 ```powershell
 .\docker-bitcoin-generate.ps1 3
 ```
-
-### Using Polar to test Lightning payments
-
-- Install and run [Polar](https://lightningpolar.com/). Setup a small network of nodes.
-- Go to your store's General Settings and enable Lightning.
-- Build your connection string using the Connect information in the Polar app.
-
-LND Connection string example: 
-type=lnd-rest;server=https://127.0.0.1:8084/;macaroonfilepath="local path to admin.macaroon on your computer, without these quotes";allowinsecure=true
-
-Now you can create a Lightning invoice on BTCPay Server regtest and make a payment through Polar.
-
-PLEASE NOTE: You may get an exception break in Visual Studio. You must quickly click "Continue" in VS so the invoice is generated.
-Or, uncheck the box that says, "Break when this exception type is thrown".
-
 
 ### Using the test litecoin-cli
 
@@ -69,20 +54,6 @@ Please, run the test `CanSetLightningServer`, this will establish a channel betw
 
 Alternatively you can run the `./docker-lightning-channel-setup.sh` script to establish the channel connection.
 The `./docker-lightning-channel-teardown.sh` script closes any existing lightning channels.
-
-### Alternative Lightning testing: Using Polar to test Lightning payments
-
-- Install and run [Polar](https://lightningpolar.com/). Setup a small network of nodes.
-- Go to your store's General Settings and enable Lightning.
-- Build your connection string using the Connect information in the Polar app.
-
-LND Connection string example: 
-type=lnd-rest;server=https://127.0.0.1:8084/;macaroonfilepath="local path to admin.macaroon on your computer, without these quotes";allowinsecure=true
-
-Now you can create a lightning invoice on BTCPay Server regtest and make a payment through Polar.
-
-PLEASE NOTE: You may get an exception break in Visual Studio. You must quickly click "Continue" in VS so the invoice is generated.
-Or, uncheck the box that says, "Break when this exception type is thrown".
 
 ## FAQ
 

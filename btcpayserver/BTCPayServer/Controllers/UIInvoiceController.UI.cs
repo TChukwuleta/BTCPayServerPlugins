@@ -12,6 +12,7 @@ using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Filters;
+using BTCPayServer.HostedServices;
 using BTCPayServer.Models;
 using BTCPayServer.Models.AppViewModels;
 using BTCPayServer.Models.InvoicingModels;
@@ -31,6 +32,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Localization;
 using Microsoft.AspNetCore.Mvc.Rendering;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using NBitcoin;
@@ -55,7 +57,7 @@ namespace BTCPayServer.Controllers
         static readonly HashSet<string> InvoiceAdditionalDataExclude;
 
         [HttpGet("invoices/{invoiceId}/deliveries/{deliveryId}/request")]
-        [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+        [Authorize(Policy = Policies.CanViewInvoices, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
         public async Task<IActionResult> WebhookDelivery(string invoiceId, string deliveryId)
         {
             var invoice = (await _InvoiceRepository.GetInvoices(new InvoiceQuery
@@ -133,9 +135,8 @@ namespace BTCPayServer.Controllers
                 Id = invoice.Id,
                 Entity = invoice,
                 State = invoiceState,
-                TransactionSpeed = invoice.SpeedPolicy == SpeedPolicy.HighSpeed ? "high" :
-                                   invoice.SpeedPolicy == SpeedPolicy.MediumSpeed ? "medium" :
-                                   invoice.SpeedPolicy == SpeedPolicy.LowMediumSpeed ? "low-medium" :
+                TransactionSpeed = invoice.SpeedPolicy.Normalize() == SpeedPolicy.MediumSpeed ? "medium" :
+                                   invoice.SpeedPolicy.Normalize() == SpeedPolicy.LowMediumSpeed ? "low-medium" :
                                    "low",
                 CreatedDate = invoice.InvoiceTime,
                 ExpirationDate = invoice.ExpirationTime,
@@ -146,11 +147,13 @@ namespace BTCPayServer.Controllers
                     : _displayFormatter.Currency(invoice.Metadata.TaxIncluded ?? 0.0m, invoice.Currency),
                 NotificationUrl = invoice.NotificationURL?.AbsoluteUri,
                 RedirectUrl = invoice.RedirectURL?.AbsoluteUri,
+                OrderUrl = GetSafeHttpUrl(invoice.Metadata.OrderUrl),
                 TypedMetadata = invoice.Metadata,
                 StatusException = invoice.ExceptionStatus,
                 Events = await _InvoiceRepository.GetInvoiceLogs(invoice.Id),
                 Metadata = metaData,
                 Archived = invoice.Archived,
+                Comment = invoice.Metadata.Comment,
                 HasRefund = invoice.Refunds.Any(),
                 CanRefund = invoiceState.CanRefund(),
                 Refunds = invoice.Refunds,
@@ -179,7 +182,7 @@ namespace BTCPayServer.Controllers
                 // overwrite with parsed JSON if possible
                 try
                 {
-                    additionalData["posData"] = PosDataParser.ParsePosData(JObject.Parse(posData));
+                    additionalData["posData"] = PosDataParser.ParsePosData(JsonParser.ParseObject(posData));
                 }
                 catch (Exception)
                 {
@@ -193,6 +196,7 @@ namespace BTCPayServer.Controllers
         }
 
         [XFrameOptions(null)]
+        [Storefront]
         [HttpGet("i/{invoiceId}/receipt")]
         public async Task<IActionResult> InvoiceReceipt(string invoiceId, [FromQuery] bool print = false)
         {
@@ -202,26 +206,25 @@ namespace BTCPayServer.Controllers
             var store = await _StoreRepository.GetStoreByInvoiceId(i.Id);
             if (store is null)
                 return NotFound();
-
-            if (!await ValidateAccessForArchivedInvoice(i))
+            var storeBlob = store.GetStoreBlob();
+            var receipt = InvoiceDataBase.ReceiptOptions.Merge(storeBlob.ReceiptOptions, i.ReceiptOptions);
+            if (!await ValidateAccessToInvoice(i, storeBlob, receipt))
                 return NotFound();
 
-            var receipt = InvoiceDataBase.ReceiptOptions.Merge(store.GetStoreBlob().ReceiptOptions, i.ReceiptOptions);
             if (receipt.Enabled is not true)
             {
                 return i.RedirectURL is not null
                     ? Redirect(i.RedirectURL.ToString())
                     : NotFound();
             }
-
-            var storeBlob = store.GetStoreBlob();
             var vm = new InvoiceReceiptViewModel
             {
                 InvoiceId = i.Id,
                 OrderId = i.Metadata?.OrderId,
-                RedirectUrl = i.RedirectURL?.AbsoluteUri ?? i.Metadata?.OrderUrl,
+                RedirectUrl = i.RedirectURL?.AbsoluteUri ?? GetSafeHttpUrl(i.Metadata?.OrderUrl),
                 Status = i.Status,
                 Currency = i.Currency,
+                InvoiceAmount = i.Price,
                 Timestamp = i.InvoiceTime,
                 StoreName = store.StoreName,
                 StoreBranding = await StoreBrandingViewModel.CreateAsync(Request, _uriResolver, storeBlob),
@@ -265,7 +268,8 @@ namespace BTCPayServer.Controllers
 
             var payments = ViewPaymentRequestViewModel.PaymentRequestInvoicePayment.GetViewModels(i, _displayFormatter, _transactionLinkProviders, _handlers);
             vm.TaxIncluded = i.Metadata?.TaxIncluded ?? 0.0m;
-            vm.Amount = i.PaidAmount.Net;
+            vm.PaidAmount = i.PaidAmount.Net;
+            vm.IsOverpaid = i.ExceptionStatus == InvoiceExceptionStatus.PaidOver;
             vm.Payments = receipt.ShowPayments is false ? null : payments;
 
             return View(print ? "InvoiceReceiptPrint" : "InvoiceReceipt", vm);
@@ -285,12 +289,13 @@ namespace BTCPayServer.Controllers
                                             .FirstOrDefaultAsync(cancellationToken);
             if (invoice is null)
                 return NotFound();
-            var currentRefund = invoice.Refunds.OrderByDescending(r => r.PullPaymentData.StartDate).FirstOrDefault();
+            var currentRefund = invoice.Refunds.Where(r => !r.PullPaymentData.Archived)
+                .OrderByDescending(r => r.PullPaymentData.StartDate).FirstOrDefault();
             if (currentRefund?.PullPaymentDataId is null && User.GetIdOrNull() is null)
                 return NotFound();
             if (!invoice.GetInvoiceState().CanRefund())
                 return NotFound();
-            if (currentRefund?.PullPaymentDataId is string ppId && !currentRefund.PullPaymentData.Archived)
+            if (currentRefund?.PullPaymentDataId is string ppId)
             {
                 // TODO: Having dedicated UI later on
                 return RedirectToAction(nameof(UIPullPaymentController.ViewPullPayment),
@@ -339,6 +344,13 @@ namespace BTCPayServer.Controllers
             if (invoice?.GetInvoiceState().CanRefund() is not true)
                 return NotFound();
 
+            if (await PullPaymentHostedService.FindOpenRefundId(ctx, invoiceId, cancellationToken) is { } currentPpId)
+            {
+                return RedirectToAction(nameof(UIPullPaymentController.ViewPullPayment),
+                                "UIPullPayment",
+                                new { pullPaymentId = currentPpId });
+            }
+
             var store = HttpContext.GetStoreData();
             var pmi = PayoutMethodId.Parse(model.SelectedPayoutMethod);
             var cdCurrency = _CurrencyNameTable.GetCurrencyData(invoice.Currency, true);
@@ -362,21 +374,13 @@ namespace BTCPayServer.Controllers
                 return View("_RefundModal", model);
             }
 
-            var accounting = paymentMethod.Calculate();
-            var cryptoPaid = accounting.Paid;
-            var dueAmount = accounting.TotalDue;
-
-            // If no payment, but settled and marked, assume it has been fully paid
-            if (cryptoPaid is 0 && invoice is { Status: InvoiceStatus.Settled, ExceptionStatus: InvoiceExceptionStatus.Marked })
-            {
-                cryptoPaid = accounting.TotalDue;
-                dueAmount = 0;
-            }
+            var (cryptoPaid, dueAmount) = paymentMethod.CalculateRefundableAmounts();
 
             var paymentMethodCurrency = paymentMethod.Currency;
+            var paidCurrency = Math.Round(cryptoPaid * paymentMethod.Rate, cdCurrency.Divisibility);
 
             var isPaidOver = invoice.ExceptionStatus == InvoiceExceptionStatus.PaidOver;
-            decimal? overpaidAmount = isPaidOver ? Math.Round(cryptoPaid - dueAmount, paymentMethod.Divisibility) : null;
+            decimal? overpaidAmount = isPaidOver ? Math.Max(0, Math.Round(cryptoPaid - dueAmount, paymentMethod.Divisibility)) : null;
             int ppDivisibility = paymentMethod.Divisibility;
             switch (model.RefundStep)
             {
@@ -384,7 +388,6 @@ namespace BTCPayServer.Controllers
                     model.RefundStep = RefundSteps.SelectRate;
                     model.Title = StringLocalizer["How much to refund?"];
 
-                    var paidCurrency = Math.Round(cryptoPaid * paymentMethod.Rate, cdCurrency.Divisibility);
                     model.CryptoAmountThen = cryptoPaid.RoundToSignificant(paymentMethod.Divisibility);
                     model.RateThenText = _displayFormatter.Currency(model.CryptoAmountThen, paymentMethodCurrency);
                     rules = store.GetStoreBlob().GetRateRules(_defaultRules);
@@ -428,6 +431,10 @@ namespace BTCPayServer.Controllers
                     {
                         ModelState.AddModelError(nameof(model.SubtractPercentage), StringLocalizer["Percentage must be a numeric value between 0 and 100"]);
                     }
+                    if (cryptoPaid <= 0 && model.SelectedRefundOption is "RateThen" or "CurrentRate" or "Fiat")
+                    {
+                        ModelState.AddModelError(nameof(model.SelectedRefundOption), StringLocalizer["There are no settled payments to refund"]);
+                    }
                     if (!ModelState.IsValid)
                     {
                         return View("_RefundModal", model);
@@ -437,20 +444,30 @@ namespace BTCPayServer.Controllers
                     {
                         case "RateThen":
                             createPullPayment.Currency = paymentMethodCurrency;
-                            createPullPayment.Amount = model.CryptoAmountThen;
+                            createPullPayment.Amount = cryptoPaid.RoundToSignificant(paymentMethod.Divisibility);
                             createPullPayment.AutoApproveClaims = authorizedForAutoApprove;
                             break;
 
                         case "CurrentRate":
+                            rules = store.GetStoreBlob().GetRateRules(_defaultRules);
+                            rateResult = await _RateProvider.FetchRate(
+                                new CurrencyPair(paymentMethodCurrency, invoice.Currency), rules, new StoreIdRateContext(store.Id),
+                                cancellationToken);
+                            if (rateResult.BidAsk is null)
+                            {
+                                ModelState.AddModelError(nameof(model.SelectedRefundOption),
+                                    StringLocalizer["Impossible to fetch rate: {0}", rateResult.EvaluatedRule]);
+                                return View("_RefundModal", model);
+                            }
                             createPullPayment.Currency = paymentMethodCurrency;
-                            createPullPayment.Amount = model.CryptoAmountNow;
+                            createPullPayment.Amount = Math.Round(paidCurrency / rateResult.BidAsk.Bid, paymentMethod.Divisibility);
                             createPullPayment.AutoApproveClaims = authorizedForAutoApprove;
                             break;
 
                         case "Fiat":
                             ppDivisibility = cdCurrency.Divisibility;
                             createPullPayment.Currency = invoice.Currency;
-                            createPullPayment.Amount = model.FiatAmount;
+                            createPullPayment.Amount = paidCurrency;
                             createPullPayment.AutoApproveClaims = false;
                             break;
 
@@ -466,6 +483,10 @@ namespace BTCPayServer.Controllers
                             {
                                 ModelState.AddModelError(nameof(model.SelectedRefundOption), StringLocalizer["Overpaid amount cannot be calculated"]);
                             }
+                            else if (overpaidAmount <= 0)
+                            {
+                                ModelState.AddModelError(nameof(model.SelectedRefundOption), StringLocalizer["The overpaid amount has not settled yet"]);
+                            }
                             if (!ModelState.IsValid)
                             {
                                 return View("_RefundModal", model);
@@ -473,7 +494,7 @@ namespace BTCPayServer.Controllers
 
                             createPullPayment.Currency = paymentMethodCurrency;
                             createPullPayment.Amount = overpaidAmount!.Value;
-                            createPullPayment.AutoApproveClaims = true;
+                            createPullPayment.AutoApproveClaims = authorizedForAutoApprove;
                             break;
 
                         case "Custom":
@@ -507,6 +528,9 @@ namespace BTCPayServer.Controllers
                                 return View("_RefundModal", model);
                             }
 
+                            ppDivisibility = string.Equals(model.CustomCurrency, paymentMethodCurrency, StringComparison.OrdinalIgnoreCase)
+                                ? paymentMethod.Divisibility
+                                : _CurrencyNameTable.GetCurrencyData(model.CustomCurrency, false).Divisibility;
                             createPullPayment.Currency = model.CustomCurrency;
                             createPullPayment.Amount = model.CustomAmount;
                             createPullPayment.AutoApproveClaims = authorizedForAutoApprove && paymentMethodCurrency == model.CustomCurrency;
@@ -528,20 +552,21 @@ namespace BTCPayServer.Controllers
                 var reduceByAmount = createPullPayment.Amount * (model.SubtractPercentage / 100);
                 createPullPayment.Amount = Math.Round(createPullPayment.Amount - reduceByAmount, ppDivisibility);
             }
-
-            var ppId = await _paymentHostedService.CreatePullPayment(store, createPullPayment);
-            TempData.SetStatusMessageModel(new StatusMessageModel
+            if (createPullPayment.Amount <= 0)
             {
-                Html = "Refund successfully created!<br />Share the link to this page with a customer.<br />The customer needs to enter their address and claim the refund.<br />Once a customer claims the refund, you will get a notification and would need to approve and initiate it from your Store > Payouts.",
-                Severity = StatusMessageModel.StatusSeverity.Success
-            });
+                ModelState.AddModelError(nameof(model.SelectedRefundOption), StringLocalizer["Refund amount must be greater than 0"]);
+                return View("_RefundModal", model);
+            }
 
-            ctx.Refunds.Add(new RefundData
+            var (ppId, created) = await _paymentHostedService.GetOrCreateRefundPullPayment(store, createPullPayment, invoice.Id);
+            if (created)
             {
-                InvoiceDataId = invoice.Id,
-                PullPaymentDataId = ppId
-            });
-            await ctx.SaveChangesAsync(cancellationToken);
+                TempData.SetStatusMessageModel(new StatusMessageModel
+                {
+                    Html = "Refund successfully created!<br />Share the link to this page with a customer.<br />The customer needs to enter their address and claim the refund.<br />Once a customer claims the refund, you will get a notification and would need to approve and initiate it from your Store > Payouts.",
+                    Severity = StatusMessageModel.StatusSeverity.Success
+                });
+            }
 
             // TODO: Having dedicated UI later on
             return RedirectToAction(nameof(UIPullPaymentController.ViewPullPayment),
@@ -608,6 +633,33 @@ namespace BTCPayServer.Controllers
                     ? StringLocalizer["The invoice has been archived and will no longer appear in the invoice list by default."].Value
                     : StringLocalizer["The invoice has been unarchived and will appear in the invoice list by default again."].Value
             });
+            return RedirectToAction(nameof(Invoice), new { invoiceId });
+        }
+
+        [HttpPost("invoices/{invoiceId}/comment")]
+        [HttpPost("/stores/{storeId}/invoices/{invoiceId}/comment")]
+        [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie, Policy = Policies.CanViewInvoices)]
+        public async Task<IActionResult> Comment(string invoiceId, string comment, string? returnUrl = null)
+        {
+            var invoice = (await _InvoiceRepository.GetInvoices(new InvoiceQuery
+            {
+                InvoiceId = [invoiceId],
+                StoreId = [HttpContext.GetStoreData().Id],
+                UserId = GetUserIdForInvoiceQuery()
+            })).FirstOrDefault();
+            if (invoice is null)
+                return NotFound();
+
+            await _InvoiceRepository.UpdateInvoiceMetadata(invoiceId, "comment", string.IsNullOrWhiteSpace(comment?.Trim()) ? null : comment.Trim());
+            TempData.SetStatusMessageModel(new StatusMessageModel
+            {
+                Severity = StatusMessageModel.StatusSeverity.Success,
+                Message = string.IsNullOrWhiteSpace(comment)
+                    ? StringLocalizer["The comment has been removed."].Value
+                    : StringLocalizer["The comment has been saved."].Value
+            });
+            if (!string.IsNullOrEmpty(returnUrl) && Url.IsLocalUrl(returnUrl))
+                return Redirect(returnUrl);
             return RedirectToAction(nameof(Invoice), new { invoiceId });
         }
 
@@ -696,33 +748,52 @@ namespace BTCPayServer.Controllers
             return new HashSet<string>(addresses);
         }
 
-        [HttpGet("i/{invoiceId}")]
-        [HttpGet("i/{invoiceId}/{paymentMethodId}")]
         [HttpGet("invoice")]
         [AcceptMediaTypeConstraint("application/bitcoin-paymentrequest", false)]
         [XFrameOptions(null)]
         [ReferrerPolicy("origin")]
-        public async Task<IActionResult> Checkout(string? invoiceId, string? id = null, string? paymentMethodId = null,
-            [FromQuery] string? view = null, [FromQuery] string? lang = null)
+        public IActionResult LegacyCheckout(string? invoiceId, string? id = null, string? paymentMethodId = null)
         {
             // Keep compatibility with Bitpay
             invoiceId ??= id;
-
             if (invoiceId is null)
                 return NotFound();
 
-            var model = await GetCheckoutModel(invoiceId, paymentMethodId == null ? null : PaymentMethodId.Parse(paymentMethodId), lang);
+            var url = Url.InvoiceCheckout(invoiceId, paymentMethodId);
+            var query = Request.Query.Where(p =>
+                !p.Key.Equals("invoiceId", StringComparison.OrdinalIgnoreCase) &&
+                !p.Key.Equals("id", StringComparison.OrdinalIgnoreCase) &&
+                !p.Key.Equals("paymentMethodId", StringComparison.OrdinalIgnoreCase));
+            return RedirectPermanent(QueryHelpers.AddQueryString(url, query));
+        }
+
+        [HttpGet("i/{invoiceId}")]
+        [HttpGet("i/{invoiceId}/{paymentMethodId}")]
+        [AcceptMediaTypeConstraint("application/bitcoin-paymentrequest", false)]
+        [XFrameOptions(null)]
+        [ReferrerPolicy("origin")]
+        [Storefront]
+        public async Task<IActionResult> Checkout(string invoiceId, string? paymentMethodId = null,
+            [FromQuery] string? view = null)
+        {
+            var model = await GetCheckoutModel(invoiceId, paymentMethodId == null ? null : PaymentMethodId.Parse(paymentMethodId));
             if (model == null)
             {
                 // see if the invoice actually exists and is in a state for which we do not display the checkout
                 // TODO: Can happen if the invoice has lazy activation which failed for all payment methods. We should display error instead...
                 var invoice = await _InvoiceRepository.GetInvoice(invoiceId);
-                var store = invoice != null ? await _StoreRepository.GetStoreByInvoiceId(invoice.Id) : null;
-                var receipt = invoice != null && store != null ? InvoiceDataBase.ReceiptOptions.Merge(store.GetStoreBlob().ReceiptOptions, invoice.ReceiptOptions) : null;
-                var redirectUrl = invoice?.RedirectURL?.ToString();
-                return receipt?.Enabled is true
-                    ? RedirectToAction(nameof(InvoiceReceipt), new { invoiceId })
-                    : !string.IsNullOrEmpty(redirectUrl) ? Redirect(redirectUrl) : NotFound();
+                if (invoice is null)
+                    return NotFound();
+                var store = await _StoreRepository.GetStoreByInvoiceId(invoice.Id);
+                if (store is null)
+                    return NotFound();
+                var storeBlob = store.GetStoreBlob();
+                var receipt = InvoiceDataBase.ReceiptOptions.Merge(storeBlob.ReceiptOptions, invoice.ReceiptOptions);
+                if (receipt.Enabled is true && await ValidateAccessToInvoice(invoice, storeBlob, receipt))
+                    return RedirectToAction(nameof(InvoiceReceipt), new { invoiceId });
+                return !await ValidateAccessToInvoice(invoice, storeBlob) || string.IsNullOrEmpty(invoice.RedirectURL?.ToString()) ?
+                    NotFound() :
+                    Redirect(invoice.RedirectURL.ToString());
             }
 
             if (view == "modal")
@@ -731,22 +802,21 @@ namespace BTCPayServer.Controllers
             return View(model);
         }
 
-        private async Task<CheckoutModel?> GetCheckoutModel(string invoiceId, PaymentMethodId? paymentMethodId, string? lang, HashSet<PaymentMethodId>? excludedPaymentMethodIds = null)
+        private async Task<CheckoutModel?> GetCheckoutModel(string invoiceId, PaymentMethodId? paymentMethodId, HashSet<PaymentMethodId>? excludedPaymentMethodIds = null)
         {
             var originalPaymentMethodId = paymentMethodId;
             var invoice = await _InvoiceRepository.GetInvoice(invoiceId);
             if (invoice == null)
                 return null;
 
-            if (!await ValidateAccessForArchivedInvoice(invoice))
-                return null;
-
             var store = await _StoreRepository.FindStore(invoice.StoreId);
             if (store == null)
                 return null;
+            var storeBlob = store.GetStoreBlob();
+            if (!await ValidateAccessToInvoice(invoice, storeBlob))
+                return null;
             excludedPaymentMethodIds ??= new HashSet<PaymentMethodId>();
             bool isDefaultPaymentId = false;
-            var storeBlob = store.GetStoreBlob();
 
             var displayedPaymentMethods = invoice.GetPaymentPrompts()
                 .Where(p => !excludedPaymentMethodIds.Contains(p.PaymentMethodId))
@@ -814,39 +884,30 @@ namespace BTCPayServer.Controllers
             if (prompt is null)
                 return null;
             if (activated)
-                return await GetCheckoutModel(invoiceId, paymentMethodId, lang, excludedPaymentMethodIds);
+                return await GetCheckoutModel(invoiceId, paymentMethodId, excludedPaymentMethodIds);
 
             if (!prompt.Activated)
             {
                 // It failed to activate. Let's try to exclude it and retry
                 excludedPaymentMethodIds.Add(prompt.PaymentMethodId);
-                return await GetCheckoutModel(invoiceId, originalPaymentMethodId, lang, excludedPaymentMethodIds);
+                return await GetCheckoutModel(invoiceId, originalPaymentMethodId, excludedPaymentMethodIds);
             }
 
             var accounting = prompt.Calculate();
 
-            switch (lang?.ToLowerInvariant())
-            {
-                case "auto":
-                case null when storeBlob.AutoDetectLanguage:
-                    lang = _languageService.AutoDetectLanguageUsingHeader(HttpContext.Request.Headers, null)?.Code;
-                    break;
-                case { } langs when !string.IsNullOrEmpty(langs):
-                    {
-                        lang = _languageService.FindLanguage(langs)?.Code;
-                        break;
-                    }
-            }
-            lang ??= storeBlob.DefaultLang;
-
-            var receiptEnabled = InvoiceDataBase.ReceiptOptions.Merge(storeBlob.ReceiptOptions, invoice.ReceiptOptions).Enabled is true;
-            var receiptUrl = receiptEnabled ? _linkGenerator.ReceiptLink(invoiceId, Request.GetRequestBaseUrl()) : null;
+            var receipt = InvoiceDataBase.ReceiptOptions.Merge(storeBlob.ReceiptOptions, invoice.ReceiptOptions);
+            var receiptUrl = receipt.Enabled is true && await ValidateAccessToInvoice(invoice, storeBlob, receipt)
+                ? _linkGenerator.ReceiptLink(invoiceId, Request.GetRequestBaseUrl())
+                : null;
 
             var orderId = invoice.Metadata.OrderId;
             var supportUrl = !string.IsNullOrEmpty(storeBlob.StoreSupportUrl)
-                ? storeBlob.StoreSupportUrl
-                    .Replace("{OrderId}", string.IsNullOrEmpty(orderId) ? string.Empty : Uri.EscapeDataString(orderId))
-                    .Replace("{InvoiceId}", Uri.EscapeDataString(invoice.Id))
+                ? TextTemplate.CreateUrlTemplate(storeBlob.StoreSupportUrl)
+                    .Render(new JObject
+                    {
+                        ["OrderId"] = orderId ?? string.Empty,
+                        ["InvoiceId"] = invoice.Id
+                    })
                 : null;
 
             string GetPaymentMethodImage(PaymentMethodId paymentMethodId2)
@@ -864,9 +925,9 @@ namespace BTCPayServer.Controllers
                 RootPath = Request.PathBase.Value.WithTrailingSlash(),
                 OrderId = orderId,
                 InvoiceId = invoiceId,
-                DefaultLang = lang ?? invoice.DefaultLanguage ?? storeBlob.DefaultLang ?? "en",
                 ShowPayInWalletButton = storeBlob.ShowPayInWalletButton,
                 ShowStoreHeader = storeBlob.ShowStoreHeader,
+                NfcEnabled = storeBlob.NfcEnabled,
                 StoreBranding = await StoreBrandingViewModel.CreateAsync(Request, _uriResolver, storeBlob),
                 HtmlTitle = storeBlob.HtmlTitle ?? "BTCPay Invoice",
                 CelebratePayment = storeBlob.CelebratePayment,
@@ -879,10 +940,8 @@ namespace BTCPayServer.Controllers
                 // The Tweak is part of the PaymentMethodFee, but let's not show it in the UI as it's negligible.
                 OrderAmount = ShowMoney(accounting.TotalDue - (prompt.PaymentMethodFee - prompt.TweakFee)),
                 IsUnsetTopUp = invoice.IsUnsetTopUp(),
-                CustomerEmail = invoice.Metadata.BuyerEmail,
                 ExpirationSeconds = Math.Max(0, (int)(invoice.ExpirationTime - DateTimeOffset.UtcNow).TotalSeconds),
                 DisplayExpirationTimer = (int)storeBlob.DisplayExpirationTimer.TotalSeconds,
-                MaxTimeSeconds = (int)(invoice.ExpirationTime - invoice.InvoiceTime).TotalSeconds,
                 MaxTimeMinutes = (int)(invoice.ExpirationTime - invoice.InvoiceTime).TotalMinutes,
                 ItemDesc = invoice.Metadata.ItemDesc,
                 Rate = ExchangeRate(prompt.Currency, prompt, DisplayFormatter.CurrencyFormat.Symbol),
@@ -944,9 +1003,6 @@ namespace BTCPayServer.Controllers
                 model.NfcReadSoundUrl = string.Concat(Request.GetAbsoluteRootUri().ToString(), "checkout/nfcread.mp3");
             }
 
-            var expiration = TimeSpan.FromSeconds(model.ExpirationSeconds);
-            model.TimeLeft = expiration.PrettyPrint();
-
             if (_handlers.TryGetValue(paymentMethodId, out var h))
             {
                 var ctx = new CheckoutModelContext(model, store, storeBlob, invoice, Url, prompt, h);
@@ -989,11 +1045,11 @@ namespace BTCPayServer.Controllers
         [HttpGet("invoice/{invoiceId}/{implicitPaymentMethodId}/status")]
         [HttpGet("invoice/status")]
         [IgnoreAntiforgeryToken]
-        public async Task<IActionResult> GetStatus(string invoiceId, string? paymentMethodId = null, string? implicitPaymentMethodId = null, [FromQuery] string? lang = null)
+        public async Task<IActionResult> GetStatus(string invoiceId, string? paymentMethodId = null, string? implicitPaymentMethodId = null)
         {
             if (string.IsNullOrEmpty(paymentMethodId))
                 paymentMethodId = implicitPaymentMethodId;
-            var model = await GetCheckoutModel(invoiceId, paymentMethodId == null ? null : PaymentMethodId.Parse(paymentMethodId), lang);
+            var model = await GetCheckoutModel(invoiceId, paymentMethodId == null ? null : PaymentMethodId.Parse(paymentMethodId));
             if (model == null)
                 return NotFound();
             return Json(model);
@@ -1010,10 +1066,10 @@ namespace BTCPayServer.Controllers
             if (!HttpContext.WebSockets.IsWebSocketRequest)
                 return NotFound();
             var invoice = await _InvoiceRepository.GetInvoice(invoiceId);
-            if (invoice == null || invoice.Status == InvoiceStatus.Settled || invoice.Status == InvoiceStatus.Invalid || invoice.Status == InvoiceStatus.Expired)
+            if (invoice is not { Status: not InvoiceStatus.Settled and not InvoiceStatus.Invalid and not InvoiceStatus.Expired })
                 return NotFound();
 
-            if (!await ValidateAccessForArchivedInvoice(invoice))
+            if (!await ValidateAccessToInvoice(invoice))
                 return NotFound();
 
             var webSocket = await HttpContext.WebSockets.AcceptWebSocketAsync();
@@ -1023,12 +1079,9 @@ namespace BTCPayServer.Controllers
                 leases.Add(_EventAggregator.SubscribeAsync<Events.InvoiceDataChangedEvent>(async o => await NotifySocket(webSocket, o.InvoiceId, invoiceId)));
                 leases.Add(_EventAggregator.SubscribeAsync<Events.InvoiceNewPaymentDetailsEvent>(async o => await NotifySocket(webSocket, o.InvoiceId, invoiceId)));
                 leases.Add(_EventAggregator.SubscribeAsync<Events.InvoiceEvent>(async o => await NotifySocket(webSocket, o.Invoice.Id, invoiceId)));
-                while (true)
-                {
-                    var message = await webSocket.ReceiveAndPingAsync(DummyBuffer, cancellationToken);
-                    if (message.MessageType == WebSocketMessageType.Close)
-                        break;
-                }
+                var message = await webSocket.ReceiveAndPingAsync(DummyBuffer, cancellationToken);
+                if (message.MessageType != WebSocketMessageType.Close)
+                    webSocket.Abort();
             }
             catch (WebSocketException) { }
             finally
@@ -1057,29 +1110,15 @@ namespace BTCPayServer.Controllers
 
         [HttpGet("/stores/{storeId}/invoices")]
         [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie, Policy = Policies.CanViewInvoices)]
-        public async Task<IActionResult> ListInvoices(InvoicesModel? model = null)
+        public async Task<IActionResult> ListInvoices(string storeId, InvoicesModel? model = null)
         {
-            model = this.ParseListQuery(model ?? new InvoicesModel());
-            var timezoneOffset = model.TimezoneOffset ?? 0;
-            var searchTerm = string.IsNullOrEmpty(model.SearchText) ? model.SearchTerm : $"{model.SearchText},{model.SearchTerm}";
-            var fs = new SearchString(searchTerm, timezoneOffset);
-            string? storeId = model.StoreId;
-            var storeIds = new HashSet<string>();
-            if (storeId is not null)
-            {
-                storeIds.Add(storeId);
-            }
-            if (fs.GetFilterArray("storeid") is { } l)
-            {
-                foreach (var i in l)
-                    storeIds.Add(i);
-            }
-            model.Search = fs;
-            model.SearchText = fs.TextCombined;
-
+            model ??= new InvoicesModel();
+            var fs = model.GetSearch();
+            if (model.FilterCommand is not null)
+                return model.Redirect(Request);
             var apps =  await _appService.GetAllApps(User.GetIdOrNull(), false, storeId);
-            InvoiceQuery invoiceQuery = GetInvoiceQuery(fs, apps, timezoneOffset);
-            invoiceQuery.StoreId = storeIds.ToArray();
+            InvoiceQuery invoiceQuery = GetInvoiceQuery(fs, apps);
+            invoiceQuery.StoreId = [storeId];
             invoiceQuery.Take = model.Count;
             invoiceQuery.Skip = model.Skip;
             invoiceQuery.IncludeRefunds = true;
@@ -1107,22 +1146,25 @@ namespace BTCPayServer.Controllers
                     RedirectUrl = invoice.RedirectURL?.AbsoluteUri ?? string.Empty,
                     Amount = invoice.Price,
                     Currency = invoice.Currency,
+                    Comment = invoice.Metadata.Comment ?? string.Empty,
                     CanMarkInvalid = state.CanMarkInvalid(),
                     CanMarkSettled = state.CanMarkComplete(),
                     Details = InvoicePopulatePayments(invoice),
                     HasRefund = invoice.Refunds.Any()
                 });
             }
+
+            ViewData.SetPageTimeZone(fs);
             return View(model);
         }
 
-        private InvoiceQuery GetInvoiceQuery(SearchString fs, ListAppsViewModel.ListAppViewModel[] apps, int timezoneOffset = 0)
+        private InvoiceQuery GetInvoiceQuery(SearchString fs, ListAppsViewModel.ListAppViewModel[] apps)
         {
             var query = new InvoiceQuery()
             {
                 UserId = GetUserIdForInvoiceQuery()
             };
-            query.FillFromSearchText(fs, timezoneOffset);
+            query.FillFromSearchText(fs);
             if (fs.GetFilterArray("appid") is { } appIds)
             {
                 var appsById = apps.ToDictionary(a => a.Id);
@@ -1137,42 +1179,39 @@ namespace BTCPayServer.Controllers
         }
 
         [HttpGet("/stores/{storeId}/invoices/create")]
-        [HttpGet("invoices/create")]
         [Authorize(Policy = Policies.CanCreateInvoice, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
-        public async Task<IActionResult> CreateInvoice(InvoicesModel? model = null)
+        public Task<IActionResult> CreateInvoice()
         {
-            if (string.IsNullOrEmpty(model?.StoreId))
-            {
-                TempData[WellKnownTempData.ErrorMessage] = StringLocalizer["You need to select a store before creating an invoice."].Value;
-                return RedirectToAction(nameof(UIHomeController.Index), "UIHome");
-            }
-
-            var store = await _StoreRepository.FindStore(model.StoreId);
-            if (store == null)
-                return NotFound();
-
+            var store = HttpContext.GetStoreData();
             if (!store.AnyPaymentMethodAvailable(_handlers))
             {
-                return NoPaymentMethodResult(store.Id);
+                return Task.FromResult(NoPaymentMethodResult(store.Id));
             }
 
             var storeBlob = store.GetStoreBlob();
             var vm = new CreateInvoiceModel
             {
-                StoreId = model.StoreId,
+                StoreId = store.Id,
                 Currency = storeBlob.DefaultCurrency,
                 AvailablePaymentMethods = GetPaymentMethodsSelectList(store)
             };
 
-            return View(vm);
+            return Task.FromResult<IActionResult>(View(vm));
+        }
+
+        private static string? GetSafeHttpUrl(string? value)
+        {
+            return Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+                ? uri.AbsoluteUri
+                : null;
         }
 
         [HttpPost("/stores/{storeId}/invoices/create")]
-        [HttpPost("invoices/create")]
         [Authorize(Policy = Policies.CanCreateInvoice, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
         public async Task<IActionResult> CreateInvoice(CreateInvoiceModel model, CancellationToken cancellationToken)
         {
             var store = HttpContext.GetStoreData();
+            model.StoreId = store.Id;
             if (!store.AnyPaymentMethodAvailable(_handlers))
             {
                 return NoPaymentMethodResult(store.Id);
@@ -1185,7 +1224,7 @@ namespace BTCPayServer.Controllers
             {
                 try
                 {
-                    metadataObj = JObject.Parse(model.Metadata);
+                    metadataObj = JsonParser.ParseObject(model.Metadata);
                 }
                 catch (Exception)
                 {
@@ -1226,15 +1265,7 @@ namespace BTCPayServer.Controllers
                         DefaultPaymentMethod = model.DefaultPaymentMethod,
                         PaymentMethods = model.SupportedTransactionCurrencies?.ToArray()
                     },
-                }, store, HttpContext.Request.GetAbsoluteRoot(),
-                    entityManipulator: (entity) =>
-                    {
-                        entity.NotificationURLTemplate = model.NotificationUrl;
-                        entity.FullNotifications = true;
-                        entity.NotificationEmail = model.NotificationEmail;
-                        entity.ExtendedNotifications = model.NotificationEmail != null;
-                    },
-                    cancellationToken: cancellationToken);
+                }, store, HttpContext.Request.GetAbsoluteRoot(), cancellationToken: cancellationToken);
 
                 TempData[WellKnownTempData.SuccessMessage] = StringLocalizer["Invoice {0} just created!", result.Id].Value;
                 CreatedInvoiceId = result.Id;
@@ -1255,8 +1286,7 @@ namespace BTCPayServer.Controllers
         [HttpPost]
         [Route("invoices/{invoiceId}/changestate/{newState}")]
         [Route("stores/{storeId}/invoices/{invoiceId}/changestate/{newState}")]
-        [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie, Policy = Policies.CanViewInvoices)]
-        [IgnoreAntiforgeryToken]
+        [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie, Policy = Policies.CanManageInvoiceStatus)]
         public async Task<IActionResult> ChangeInvoiceState(string invoiceId, string newState)
         {
             var invoice = (await _InvoiceRepository.GetInvoices(new InvoiceQuery
@@ -1272,12 +1302,14 @@ namespace BTCPayServer.Controllers
             }
             if (newState == "invalid")
             {
-                await _InvoiceRepository.MarkInvoiceStatus(invoiceId, InvoiceStatus.Invalid);
+                if (!await _InvoiceRepository.MarkInvoiceStatus(invoiceId, InvoiceStatus.Invalid))
+                    return BadRequest(model);
                 model.StatusString = new InvoiceState(InvoiceStatus.Invalid, InvoiceExceptionStatus.Marked).ToString();
             }
             else if (newState == "settled")
             {
-                await _InvoiceRepository.MarkInvoiceStatus(invoiceId, InvoiceStatus.Settled);
+                if (!await _InvoiceRepository.MarkInvoiceStatus(invoiceId, InvoiceStatus.Settled))
+                    return BadRequest(model);
                 model.StatusString = new InvoiceState(InvoiceStatus.Settled, InvoiceExceptionStatus.Marked).ToString();
             }
 
@@ -1318,9 +1350,18 @@ namespace BTCPayServer.Controllers
             return RedirectToAction(nameof(ListInvoices), new { storeId });
         }
 
-        private async Task<bool> ValidateAccessForArchivedInvoice(InvoiceEntity invoice)
+        private async Task<bool> ValidateAccessToInvoice(InvoiceEntity invoice, StoreBlob? storeBlob = null, InvoiceDataBase.ReceiptOptions? receiptOpts = null)
         {
-            if (!invoice.Archived) return true;
+            if (!invoice.Archived)
+            {
+                storeBlob ??= (await _StoreRepository.FindStore(invoice.StoreId))?.GetStoreBlob() ?? new();
+                var expiration = receiptOpts is not null
+                    ? receiptOpts.PublicReceiptExpiration ??
+                      TimeSpan.FromDays(90)
+                    : storeBlob.PublicInvoiceExpiration ?? TimeSpan.FromDays(30);
+                if (expiration == TimeSpan.Zero || DateTimeOffset.UtcNow - invoice.MonitoringExpiration < expiration)
+                    return true;
+            }
             var authorizationResult = await _authorizationService.AuthorizeAsync(User, invoice.StoreId, Policies.CanViewInvoices);
             return authorizationResult.Succeeded;
         }

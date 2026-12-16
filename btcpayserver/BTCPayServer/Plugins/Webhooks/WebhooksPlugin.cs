@@ -38,13 +38,15 @@ public class WebhooksPlugin : BaseBTCPayServerPlugin
         ));
 
         services.AddHttpClient(WebhookSender.OnionNamedClient)
-            .ConfigurePrimaryHttpMessageHandler<Socks5HttpClientHandler>();
-        services.AddHttpClient(WebhookSender.LoopbackNamedClient)
-            .ConfigurePrimaryHttpMessageHandler(_ => new HttpClientHandler
+            .ConfigurePrimaryHttpMessageHandler(provider =>
             {
-                ServerCertificateCustomValidationCallback =
-                    HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
+                var handler = ActivatorUtilities.CreateInstance<Socks5HttpClientHandler>(provider);
+                handler.UseCookies = false;
+                return handler;
             });
+        services.AddHttpClient(WebhookSender.ClearnetNamedClient)
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { UseCookies = false })
+            .UseSSRFProtection();
         var userAgent = BTCPayServerEnvironment.GetUserAgentHeaderValue();
         foreach (var clientName in WebhookSender.AllClients)
         {
@@ -63,7 +65,7 @@ public class WebhooksPlugin : BaseBTCPayServerPlugin
             Controller = "UIStoreWebhooks",
             Values = ctx => new { area = Area, storeId = ctx.Store!.Id },
             Category = "Store",
-            Keywords = ["Webhooks", "Configure"]
+            Aliases = ["Webhooks", "Configure"]
         });
 
         // Add built-in webhooks
@@ -278,6 +280,7 @@ public class WebhooksPlugin : BaseBTCPayServerPlugin
     {
         services.AddWebhookTriggerProvider<InvoiceTriggerProvider>();
         var invoicePlaceholders = InvoiceTriggerProvider.GetInvoicePlaceholders();
+        var refundPlaceholders = InvoiceTriggerProvider.GetRefundPlaceholders();
         var emailTriggers = new List<EmailTriggerViewModel>()
         {
             new()
@@ -388,6 +391,18 @@ public class WebhooksPlugin : BaseBTCPayServerPlugin
                     CanIncludeCustomerEmail = true
                 },
                 PlaceHolders = invoicePlaceholders
+            },
+            new()
+            {
+                Trigger = WebhookEventType.InvoiceRefund,
+                Description = "Invoice - Refund Created",
+                DefaultEmail = new()
+                {
+                    Subject = "Refund available for Invoice {Invoice.Id}",
+                    Body = "A refund has been created for Invoice {Invoice.Id} (Order Id: {Invoice.OrderId}).\nClaim your refund here: {PullPayment.Link}",
+                    CanIncludeCustomerEmail = true
+                },
+                PlaceHolders = refundPlaceholders
             }
         };
         services.AddWebhookTriggerViewModels(emailTriggers);

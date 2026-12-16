@@ -4,7 +4,6 @@ using System.Linq;
 using System.Threading.Tasks;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
-using BTCPayServer.HostedServices;
 using BTCPayServer.Plugins.Altcoins;
 using BTCPayServer.Services;
 using NBitcoin;
@@ -24,7 +23,6 @@ namespace BTCPayServer.Payments.Bitcoin
         readonly ExplorerClientProvider _ExplorerProvider;
         private readonly BTCPayNetwork _Network;
         private readonly IFeeProviderFactory _FeeRateProviderFactory;
-        private readonly NBXplorerDashboard _dashboard;
         private readonly WalletRepository _walletRepository;
         private readonly Services.Wallets.BTCPayWalletProvider _WalletProvider;
 
@@ -38,7 +36,6 @@ namespace BTCPayServer.Payments.Bitcoin
             BTCPayNetwork network,
             IFeeProviderFactory feeRateProviderFactory,
             DisplayFormatter displayFormatter,
-            NBXplorerDashboard dashboard,
             WalletRepository walletRepository,
             Services.Wallets.BTCPayWalletProvider walletProvider)
         {
@@ -47,7 +44,6 @@ namespace BTCPayServer.Payments.Bitcoin
             _Network = network;
             PaymentMethodId = paymentMethodId;
             _FeeRateProviderFactory = feeRateProviderFactory;
-            _dashboard = dashboard;
             _walletRepository = walletRepository;
             _WalletProvider = walletProvider;
         }
@@ -179,24 +175,6 @@ namespace BTCPayServer.Payments.Bitcoin
             onchainMethod.KeyPath = reserved.KeyPath;
             onchainMethod.KeyIndex = reserved.Index ?? (int)reserved.KeyPath.Indexes.Last();
             onchainMethod.AccountDerivation = accountDerivation;
-            onchainMethod.PayjoinEnabled = blob.PayJoinEnabled &&
-                                           accountDerivation.ScriptPubKeyType() != ScriptPubKeyType.Legacy &&
-                                           _Network.SupportPayJoin;
-            var logs = paymentContext.Logs;
-            if (onchainMethod.PayjoinEnabled)
-            {
-                var isHotwallet = prepare.DerivationSchemeSettings.IsHotWallet;
-                var nodeSupport = _dashboard?.Get(_Network.CryptoCode)?.Status?.BitcoinStatus?.Capabilities
-                    ?.CanSupportTransactionCheck is true;
-                onchainMethod.PayjoinEnabled &= isHotwallet && nodeSupport;
-                if (!isHotwallet)
-                    logs.Write("Payjoin should have been enabled, but your store is not a hotwallet", InvoiceEventData.EventSeverity.Warning);
-                if (!nodeSupport)
-                    logs.Write("Payjoin should have been enabled, but your version of NBXplorer or full node does not support it.", InvoiceEventData.EventSeverity.Warning);
-                if (onchainMethod.PayjoinEnabled)
-                    logs.Write("Payjoin is enabled for this invoice.", InvoiceEventData.EventSeverity.Info);
-            }
-
             paymentMethod.Details = JObject.FromObject(onchainMethod, Serializer);
         }
 
@@ -253,6 +231,7 @@ namespace BTCPayServer.Payments.Bitcoin
             if (validationContext.Config is JValue { Type: JTokenType.String, Value: string config }
                 && parser.TryParseXpub(config, ref settings))
             {
+                settings.IsHotWallet = KeepsPreviousHotWallet(validationContext, settings);
                 validationContext.Config = JToken.FromObject(settings, Serializer);
                 return Task.CompletedTask;
             }
@@ -285,7 +264,29 @@ namespace BTCPayServer.Payments.Bitcoin
                 if (acc.AccountKey is null)
                     validationContext.ModelState.AddModelError(nameof(res.AccountKeySettings), "Missing AccountKey");
             }
+
+            if (res.IsHotWallet)
+            {
+                if (!KeepsPreviousHotWallet(validationContext, res))
+                {
+                    validationContext.ModelState.AddModelError(nameof(res.IsHotWallet),
+                        "IsHotWallet cannot be set through this API. Generate or import a wallet with private keys instead.");
+                }
+            }
+            // Not every accepted shape carries the flag, so an update of the same wallet must not clear it
+            else if (KeepsPreviousHotWallet(validationContext, res))
+            {
+                res.IsHotWallet = true;
+                validationContext.Config = JToken.FromObject(res, Serializer);
+            }
             return Task.CompletedTask;
+        }
+
+        private bool KeepsPreviousHotWallet(PaymentMethodConfigValidationContext validationContext, DerivationSchemeSettings res)
+        {
+            var previous = validationContext.PreviousConfig?.ToObject<DerivationSchemeSettings>(Serializer);
+            return previous?.IsHotWallet is true &&
+                   previous.AccountDerivation?.ToString() == res.AccountDerivation?.ToString();
         }
 
         public BitcoinLikePaymentData ParsePaymentDetails(JToken details)

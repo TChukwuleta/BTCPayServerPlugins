@@ -1,38 +1,44 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Contracts;
-using BTCPayServer.BIP78.Sender;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
+using BTCPayServer.Configuration;
 using BTCPayServer.Controllers;
 using BTCPayServer.Data;
 using BTCPayServer.Events;
 using BTCPayServer.Lightning;
 using BTCPayServer.Models.AccountViewModels;
 using BTCPayServer.Models.InvoicingModels;
+using BTCPayServer.Models.StoreViewModels;
 using BTCPayServer.Payments;
 using BTCPayServer.Payments.Lightning;
 using BTCPayServer.PayoutProcessors;
 using BTCPayServer.PayoutProcessors.Lightning;
+using BTCPayServer.Plugins.Subscriptions;
 using BTCPayServer.Plugins.Wallets;
 using BTCPayServer.Plugins.PointOfSale.Controllers;
 using BTCPayServer.Services;
+using BTCPayServer.Security.Greenfield;
 using BTCPayServer.Services.Apps;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Notifications;
 using BTCPayServer.Services.Notifications.Blobs;
 using BTCPayServer.Services.Stores;
+using BTCPayServer.Storage.Services;
 using Dapper;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using NBitcoin;
 using NBitpayClient;
 using Newtonsoft.Json;
@@ -40,6 +46,8 @@ using Newtonsoft.Json.Linq;
 using Xunit;
 using Xunit.Sdk;
 using CreateApplicationUserRequest = BTCPayServer.Client.Models.CreateApplicationUserRequest;
+using DbPeriodicTask = BTCPayServer.HostedServices.DbPeriodicTask;
+using PayoutEvent = BTCPayServer.HostedServices.PayoutEvent;
 using PosViewType = BTCPayServer.Plugins.PointOfSale.PosViewType;
 
 namespace BTCPayServer.Tests
@@ -70,6 +78,117 @@ namespace BTCPayServer.Tests
 
         [Fact(Timeout = TestTimeout)]
         [Trait("Integration", "Integration")]
+        public async Task ReportsControllerTests()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            user.GrantAccess();
+            user.RegisterDerivationScheme("BTC");
+
+            var listClient = await user.CreateClient(Policies.CanViewReports);
+            var reportNames = (await listClient.GetStoreReports(user.StoreId)).ToArray();
+            Assert.Equal(reportNames.OrderBy(name => name, StringComparer.OrdinalIgnoreCase), reportNames);
+
+            var reportsByPermission = new Dictionary<string, string[]>
+            {
+                [Policies.CanViewInvoices] = ["Invoices", "Payments", "Sales"],
+                [Policies.CanViewPaymentRequests] = ["Requests"],
+                [Policies.CanViewPayouts] = ["Payouts"],
+                [Policies.CanViewPullPayments] = ["Refunds"],
+                [WalletPolicies.CanViewWallet] = ["Wallets"],
+                [SubscriptionsPolicies.CanManageSubscribers] = ["Subscribers", "Credit History"]
+            };
+            foreach (var (permission, names) in reportsByPermission)
+            {
+                var client = await user.CreateClient(Policies.CanViewReports, permission);
+                foreach (var name in names)
+                {
+                    Assert.Contains(name, reportNames);
+                    var request = new StoreReportRequest { Search = $"view:{name},daterange:today,timezone:UTC" };
+                    await AssertPermissionError(permission, () => listClient.RunStoreReport(user.StoreId, request));
+                    Assert.Equal(name, (await client.RunStoreReport(user.StoreId, request)).ReportName);
+                }
+            }
+
+            var reportClient = await user.CreateClient(Policies.CanViewReports,
+                Permission.Create(Policies.CanViewInvoices, user.StoreId).ToString());
+            var invoiceClient = await user.CreateClient(Policies.CanCreateInvoice, Policies.CanModifyInvoices);
+            var invoice = await invoiceClient.CreateInvoice(user.StoreId, new CreateInvoiceRequest
+            {
+                Amount = 1.2m,
+                Currency = "USD"
+            });
+            await invoiceClient.MarkInvoiceStatus(invoice.Id, new MarkInvoiceStatusRequest
+            {
+                Status = InvoiceStatus.Invalid
+            });
+
+            var report = await reportClient.RunStoreReport(user.StoreId, new StoreReportRequest
+            {
+                Search = "view:invoices,daterange:alltime,timezone:UTC"
+            });
+            Assert.Equal("Invoices", report.ReportName);
+            Assert.Equal("UTC", report.TimeZone);
+            Assert.Equal(DateTimeOffset.UnixEpoch, report.From);
+            Assert.True(report.To <= DateTimeOffset.UtcNow);
+            Assert.Null(report.Charts);
+            var invoiceCreatedDate = report.GetIndex("InvoiceCreatedDate");
+            var invoicePrice = report.GetIndex("InvoicePrice");
+            Assert.NotEqual(-1, invoiceCreatedDate);
+            Assert.NotEqual(-1, invoicePrice);
+            Assert.Contains(report.Data, row => row[invoiceCreatedDate]?.Type == JTokenType.Integer);
+            Assert.Contains(report.Data, row => row[invoicePrice]?.Value<string>() == "1.20");
+
+            var explicitlyBoundedReport = await reportClient.RunStoreReport(user.StoreId, new StoreReportRequest
+            {
+                Search = "view:Invoices,startdate:2020-01-01T00:00:00Z"
+            });
+            Assert.Equal(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero), explicitlyBoundedReport.From);
+            Assert.Null(explicitlyBoundedReport.TimeZone);
+
+            var wrongPermissionClient = await user.CreateClient(Policies.CanViewInvoices);
+            await AssertPermissionError(Policies.CanViewReports,
+                async () => await wrongPermissionClient.GetStoreReports(user.StoreId));
+            await AssertPermissionError(Policies.CanViewReports,
+                async () => await wrongPermissionClient.RunStoreReport(user.StoreId, new StoreReportRequest
+                {
+                    Search = "view:Invoices,daterange:today,timezone:UTC"
+                }));
+
+            await AssertEx.AssertValidationError(["Search"], async () =>
+                await reportClient.RunStoreReport(user.StoreId, new StoreReportRequest
+                {
+                    Search = "view:Invoices,daterange:today"
+                }));
+            await AssertEx.AssertValidationError(["Search"], async () =>
+                await reportClient.RunStoreReport(user.StoreId, new StoreReportRequest
+                {
+                    Search = "view:Invoices,enddate:2026-01-01T00:00:00Z"
+                }));
+            await AssertEx.AssertValidationError(["Search"], async () =>
+                await reportClient.RunStoreReport(user.StoreId, new StoreReportRequest
+                {
+                    Search = "daterange:today,timezone:UTC"
+                }));
+            await AssertEx.AssertValidationError(["Search"], async () =>
+                await reportClient.RunStoreReport(user.StoreId, new StoreReportRequest
+                {
+                    Search = "view:Invoices,daterange:today,timezone:Not/AZone"
+                }));
+            await AssertEx.AssertValidationError(["Search"], async () =>
+                await reportClient.RunStoreReport(user.StoreId, new StoreReportRequest
+                {
+                    Search = "view:Invoices,startdate:2026-02-01T00:00:00Z,enddate:2026-01-01T00:00:00Z"
+                }));
+
+            var otherStore = await (await user.CreateClient()).CreateStore(new CreateStoreRequest { Name = "Other store" });
+            await AssertPermissionError(Policies.CanViewInvoices, () => reportClient.RunStoreReport(otherStore.Id,
+                new StoreReportRequest { Search = "view:Invoices,daterange:today,timezone:UTC" }));
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
         public async Task ApiKeysControllerTests()
         {
             using var tester = CreateServerTester();
@@ -84,6 +203,7 @@ namespace BTCPayServer.Tests
             Assert.NotNull(apiKeyData);
             Assert.Equal(client.APIKey, apiKeyData.ApiKey);
             Assert.Single(apiKeyData.Permissions);
+            Assert.Null(apiKeyData.ExpiresAt);
 
             //a client using Basic Auth has no business here
             await AssertHttpError(401, async () => await clientBasic.GetCurrentAPIKeyInfo());
@@ -97,6 +217,262 @@ namespace BTCPayServer.Tests
 
         [Fact(Timeout = TestTimeout)]
         [Trait("Integration", "Integration")]
+        public async Task ApiKeyExpirationIsPersistedAndEnforced()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync();
+            var accountClient = await user.CreateClient();
+            var expiresAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddDays(7).ToUnixTimeSeconds());
+            var key = await accountClient.CreateAPIKey(new CreateApiKeyRequest
+            {
+                Permissions = [Permission.Create(Policies.CanViewProfile)],
+                ExpiresAt = expiresAt
+            });
+            Assert.Equal(expiresAt, key.ExpiresAt);
+            var client = user.CreateClientFromAPIKey(key.ApiKey);
+            Assert.Equal(expiresAt, (await client.GetCurrentAPIKeyInfo()).ExpiresAt);
+            Assert.Equal(user.UserId, (await client.GetCurrentUser()).Id);
+            var json = await client.SendHttpRequest<JObject>($"api/v1/api-keys/current");
+            Assert.Equal(JTokenType.Integer, json["expiresAt"].Type);
+            Assert.Equal(expiresAt.ToUnixTimeSeconds(), json["expiresAt"].Value<long>());
+
+            // Expire the persisted key without sleeping, including after it has already authenticated.
+            await using (var context = tester.PayTester.GetService<ApplicationDbContextFactory>().CreateContext())
+            {
+                var persisted = await context.ApiKeys.SingleAsync(k => k.Id == key.Id);
+                Assert.Equal(expiresAt, persisted.ExpiresAt);
+                persisted.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+                await context.SaveChangesAsync();
+            }
+            await AssertHttpError(401, () => client.GetCurrentAPIKeyInfo());
+            await AssertHttpError(401, () => client.GetCurrentUser());
+
+            // Expiration is not revocation: the owner can still explicitly revoke the key.
+            await accountClient.RevokeAPIKey(key.Id);
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task ExpiredApiKeysAreCleanedUpAfterSevenDays()
+        {
+            using var tester = CreateServerTester(newDb: true);
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync();
+            // Keep test expirations in the future relative to the actual scheduler.
+            var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddYears(1).ToUnixTimeSeconds());
+            DateTimeOffset?[] expirations = [now.AddDays(-8), now.AddDays(-7), now.AddDays(-1), now.AddDays(1), null];
+            var keys = expirations.Select(expiration =>
+            {
+                var key = APIKeyRepository.New();
+                key.UserId = user.UserId;
+                key.ExpiresAt = expiration;
+                return key;
+            }).ToArray();
+            var factory = tester.PayTester.GetService<ApplicationDbContextFactory>();
+            await using (var context = factory.CreateContext())
+            {
+                context.ApiKeys.AddRange(keys);
+                context.ApiKeyPermissionUsages.AddRange(keys.Select(key => new ApiKeyPermissionUsage
+                {
+                    Id = $"{key.Id}-{Policies.CanViewProfile}",
+                    ApiKeyId = key.Id,
+                    Permission = Policies.CanViewProfile,
+                    LastUsed = now.AddDays(-9),
+                    UsageCount = 1
+                }));
+                await context.SaveChangesAsync();
+            }
+
+            var periodicTask = tester.PayTester.GetService<DbPeriodicTask>();
+            periodicTask.Now = now;
+            Assert.Equal(1, await periodicTask.RunScript("Expired API Key Cleanup"));
+            Assert.Equal(0, await periodicTask.RunScript("Expired API Key Cleanup"));
+            await using (var context = factory.CreateContext())
+            {
+                Assert.False(await context.ApiKeys.AnyAsync(key => key.Id == keys[0].Id));
+                Assert.False(await context.ApiKeyPermissionUsages.AnyAsync(usage => usage.ApiKeyId == keys[0].Id));
+                var retainedIds = keys.Skip(1).Select(key => key.Id).ToArray();
+                Assert.Equal(retainedIds.Length, await context.ApiKeys.CountAsync(key => retainedIds.Contains(key.Id)));
+                Assert.Equal(retainedIds.Length, await context.ApiKeyPermissionUsages.CountAsync(usage => retainedIds.Contains(usage.ApiKeyId)));
+            }
+
+            periodicTask.Now = now.AddSeconds(1);
+            Assert.Equal(1, await periodicTask.RunScript("Expired API Key Cleanup"));
+            await using (var context = factory.CreateContext())
+            {
+                Assert.False(await context.ApiKeys.AnyAsync(key => key.Id == keys[1].Id));
+                Assert.False(await context.ApiKeyPermissionUsages.AnyAsync(usage => usage.ApiKeyId == keys[1].Id));
+            }
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task ApiKeyExpirationCanExceed32BitUnixTime()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync(isAdmin: true);
+            var accountClient = await user.CreateClient();
+            var expiresAt = DateTimeOffset.FromUnixTimeSeconds((long)uint.MaxValue + 1);
+            var request = new CreateApiKeyRequest
+            {
+                Permissions = [Permission.Create(Policies.CanViewProfile)],
+                ExpiresAt = expiresAt
+            };
+            var key = await accountClient.CreateAPIKey(request);
+            Assert.Equal(expiresAt, key.ExpiresAt);
+            var client = user.CreateClientFromAPIKey(key.ApiKey);
+            Assert.Equal(expiresAt, (await client.GetCurrentAPIKeyInfo()).ExpiresAt);
+            var adminCreatedKey = await accountClient.CreateAPIKey(user.UserId, request);
+            Assert.Equal(expiresAt, adminCreatedKey.ExpiresAt);
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task ApiKeyExpirationMustBeInTheFuture()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync(isAdmin: true);
+            var client = await user.CreateClient();
+            foreach (var expiresAt in new[] { DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow })
+            {
+                var request = new CreateApiKeyRequest { ExpiresAt = expiresAt };
+                await AssertEx.AssertValidationError(["ExpiresAt"], () => client.CreateAPIKey(request));
+                await AssertEx.AssertValidationError(["ExpiresAt"], () => client.CreateAPIKey(user.UserId, request));
+            }
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task ExpiringApiKeyCanCreateLongerLivedAndPermanentKeys()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync();
+            var accountClient = await user.CreateClient();
+            var creatorKey = await accountClient.CreateAPIKey(new CreateApiKeyRequest
+            {
+                Permissions = [Permission.Create(Policies.Unrestricted)],
+                ExpiresAt = DateTimeOffset.UtcNow.AddDays(1)
+            });
+            var creatorClient = user.CreateClientFromAPIKey(creatorKey.ApiKey);
+            var longerExpiration = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddDays(30).ToUnixTimeSeconds());
+            var longerLivedKey = await creatorClient.CreateAPIKey(new CreateApiKeyRequest
+            {
+                Permissions = [Permission.Create(Policies.CanViewProfile)],
+                ExpiresAt = longerExpiration
+            });
+            var permanentKey = await creatorClient.CreateAPIKey(new CreateApiKeyRequest
+            {
+                Permissions = [Permission.Create(Policies.CanViewProfile)]
+            });
+            Assert.Equal(longerExpiration, longerLivedKey.ExpiresAt);
+            Assert.Null(permanentKey.ExpiresAt);
+
+            await using (var context = tester.PayTester.GetService<ApplicationDbContextFactory>().CreateContext())
+            {
+                var creator = await context.ApiKeys.SingleAsync(k => k.Id == creatorKey.Id);
+                creator.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+                await context.SaveChangesAsync();
+            }
+            await AssertHttpError(401, () => creatorClient.CreateAPIKey(new CreateApiKeyRequest()));
+            var longerLivedClient = user.CreateClientFromAPIKey(longerLivedKey.ApiKey);
+            var permanentClient = user.CreateClientFromAPIKey(permanentKey.ApiKey);
+            Assert.Equal(longerExpiration, (await longerLivedClient.GetCurrentAPIKeyInfo()).ExpiresAt);
+            Assert.Null((await permanentClient.GetCurrentAPIKeyInfo()).ExpiresAt);
+            Assert.Equal(user.UserId, (await permanentClient.GetCurrentUser()).Id);
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task StoreScopedUnrestrictedKeyCannotMintUnscopedKey()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync();
+
+            var accountClient = await user.CreateClient();
+            var scopedKey = await accountClient.CreateAPIKey(new CreateApiKeyRequest
+            {
+                Label = "Store-scoped key",
+                Permissions = new[] { Permission.Create(Policies.Unrestricted, user.StoreId) }
+            });
+            var scopedClient = user.CreateClientFromAPIKey(scopedKey.ApiKey);
+
+            await AssertHttpError(403, () => scopedClient.CreateAPIKey(new CreateApiKeyRequest
+            {
+                Permissions = new[] { Permission.Create(Policies.Unrestricted) }
+            }));
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task StoreScopedAdminKeyCannotUseServerPermissions()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var admin = tester.NewAccount();
+            await admin.GrantAccessAsync(isAdmin: true);
+
+            var accountClient = await admin.CreateClient();
+            var scopedKey = await accountClient.CreateAPIKey(new CreateApiKeyRequest
+            {
+                Label = "Store-scoped admin key",
+                Permissions = new[] { Permission.Create(Policies.Unrestricted, admin.StoreId) }
+            });
+            var scopedClient = admin.CreateClientFromAPIKey(scopedKey.ApiKey);
+
+            await AssertPermissionError(Policies.CanModifyServerSettings, () => scopedClient.GetServerRoles());
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task StoreScopedUnrestrictedKeyCannotDeleteUserAccount()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync();
+
+            var accountClient = await user.CreateClient();
+            var scopedKey = await accountClient.CreateAPIKey(new CreateApiKeyRequest
+            {
+                Label = "Store-scoped key",
+                Permissions = new[] { Permission.Create(Policies.Unrestricted, user.StoreId) }
+            });
+            var scopedClient = user.CreateClientFromAPIKey(scopedKey.ApiKey);
+
+            await AssertHttpError(403, () => scopedClient.DeleteCurrentUser());
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task ServerSettingsKeyCannotMintUnrestrictedKey()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var admin = tester.NewAccount();
+            await admin.GrantAccessAsync(isAdmin: true);
+
+            var restrictedClient = await admin.CreateClient(Policies.CanModifyServerSettings);
+            await AssertPermissionError(Policies.Unrestricted, () => restrictedClient.CreateAPIKey(
+                admin.UserId,
+                new CreateApiKeyRequest
+                {
+                    Permissions = new[] { Permission.Create(Policies.Unrestricted) }
+                }));
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
         public async Task CanUseMiscAPIs()
         {
             using (var tester = CreateServerTester())
@@ -105,11 +481,6 @@ namespace BTCPayServer.Tests
                 var acc = tester.NewAccount();
                 await acc.GrantAccessAsync();
                 var unrestricted = await acc.CreateClient();
-                var langs = await unrestricted.GetAvailableLanguages();
-                Assert.NotEmpty(langs);
-                Assert.NotNull(langs[0].Code);
-                Assert.NotNull(langs[0].DisplayName);
-
                 var perms = await unrestricted.GetPermissionMetadata();
                 Assert.NotEmpty(perms);
                 var p = perms.First(p => p.PermissionName == "unrestricted");
@@ -166,8 +537,8 @@ namespace BTCPayServer.Tests
                     Permissions = new Permission[] { Permission.Create(Policies.CanViewProfile) }
                 }));
 
-            await unrestricted.RevokeAPIKey(apiKey.ApiKey);
-            await AssertAPIError("apikey-not-found", () => unrestricted.RevokeAPIKey(apiKey.ApiKey));
+            await unrestricted.RevokeAPIKey(apiKey.Id);
+            await AssertAPIError("apikey-not-found", () => unrestricted.RevokeAPIKey(apiKey.Id));
 
 
             // Admin create API key to new user
@@ -191,7 +562,7 @@ namespace BTCPayServer.Tests
             Assert.Equal("New User", newUser.Name);
             Assert.Equal("avatar.jpg", newUser.ImageUrl);
             // Admin delete it
-            await unrestricted.RevokeAPIKey(newUser.Id, newUserAPIKey.ApiKey);
+            await unrestricted.RevokeAPIKey(newUser.Id, newUserAPIKey.Id);
             await Assert.ThrowsAsync<GreenfieldAPIException>(() => newUserClient.GetCurrentUser());
 
             // Admin create store
@@ -211,7 +582,7 @@ namespace BTCPayServer.Tests
             await Assert.ThrowsAsync<GreenfieldAPIException>(() => newUserClient.GetInvoices(store.Id));
 
             // if user is a guest or owner, then it should be ok
-            await unrestricted.AddStoreUser(store.Id, new StoreUserData() { Id = newUser.Id });
+            await unrestricted.AddStoreUser(store.Id, new AddStoreUserDataRequest { Id = newUser.Id, RequireInvitation = false });
             await newUserClient.GetInvoices(store.Id);
         }
 
@@ -230,9 +601,9 @@ namespace BTCPayServer.Tests
             Assert.Empty(await client.GetFiles());
 
             // Upload
-            var filePath = TestUtils.GetTestDataFullPath("OldInvoices.csv");
+            var filePath = TestUtils.GetTestDataFullPath("Upload.csv");
             var upload = await client.UploadFile(filePath, "text/csv");
-            Assert.Equal("OldInvoices.csv", upload.OriginalName);
+            Assert.Equal("Upload.csv", upload.OriginalName);
             Assert.NotNull(upload.Uri);
             Assert.NotNull(upload.Url);
 
@@ -241,13 +612,45 @@ namespace BTCPayServer.Tests
 
             // Single file endpoint
             var singleFile = await client.GetFile(upload.Id);
-            Assert.Equal("OldInvoices.csv", singleFile.OriginalName);
+            Assert.Equal("Upload.csv", singleFile.OriginalName);
             Assert.NotNull(singleFile.Uri);
             Assert.NotNull(singleFile.Url);
 
             // Delete
+            using var httpClient = new HttpClient();
+            Assert.Equal(HttpStatusCode.OK, (await httpClient.GetAsync(singleFile.Url)).StatusCode);
             await client.DeleteFile(upload.Id);
             Assert.Empty(await client.GetFiles());
+            // The stored file is removed too
+            Assert.Equal(HttpStatusCode.NotFound, (await httpClient.GetAsync(singleFile.Url)).StatusCode);
+
+            // A file that is already gone from storage can still be deleted
+            upload = await client.UploadFile(filePath, "text/csv");
+            var storedFile = await tester.PayTester.GetService<StoredFileRepository>().GetFile(upload.Id);
+            File.Delete(Path.Combine(tester.PayTester.GetService<IOptions<DataDirectories>>().Value.StorageDir, storedFile.StorageFileName));
+            await client.DeleteFile(upload.Id);
+            Assert.Empty(await client.GetFiles());
+
+            // A storage error is an API error, and the file is kept
+            upload = await client.UploadFile(filePath, "text/csv");
+            var fileRepository = tester.PayTester.GetService<StoredFileRepository>();
+            storedFile = await fileRepository.GetFile(upload.Id);
+            var storagePath = Path.Combine(tester.PayTester.GetService<IOptions<DataDirectories>>().Value.StorageDir, storedFile.StorageFileName);
+            File.Delete(storagePath);
+            Directory.CreateDirectory(storagePath);
+            try
+            {
+                await AssertAPIError("file-delete-failed", () => client.DeleteFile(upload.Id));
+                Assert.NotNull(await fileRepository.GetFile(upload.Id));
+            }
+            finally
+            {
+                Directory.Delete(storagePath);
+            }
+
+            // Retry once the storage error has been resolved
+            await client.DeleteFile(upload.Id);
+            Assert.Null(await fileRepository.GetFile(upload.Id));
 
             // Profile image
             await AssertValidationError(["file"],
@@ -317,7 +720,7 @@ namespace BTCPayServer.Tests
                     user.StoreId,
                     new PointOfSaleAppRequest
                     {
-                        AppName = "this is a really long app name this is a really long app name this is a really long app name",
+                        AppName = new string('a', AppData.MaxNameLength + 1),
                     }
                 )
             );
@@ -412,7 +815,7 @@ namespace BTCPayServer.Tests
             {
                 await client.GetApp("some random ID lol");
             });
-            await AssertHttpError(404, async () =>
+            await AssertHttpError(403, async () =>
             {
                 await client.GetPosApp("some random ID lol");
             });
@@ -447,6 +850,11 @@ namespace BTCPayServer.Tests
             Assert.Equal("new app name", retrievedPosApp.AppName);
             Assert.Equal("new app title", retrievedPosApp.Title);
 
+            var otherUser = tester.NewAccount();
+            await otherUser.RegisterAsync();
+            var otherClient = await otherUser.CreateClient(Policies.CanViewStoreSettings);
+            await AssertPermissionError(Policies.CanViewStoreSettings, () => otherClient.GetPosApp(app.Id));
+
             // Make sure we return a 403 if we try to delete an app that doesn't exist
             await AssertHttpError(403, async () =>
             {
@@ -479,7 +887,7 @@ namespace BTCPayServer.Tests
                     user.StoreId,
                     new CrowdfundAppRequest
                     {
-                        AppName = "this is a really long app name this is a really long app name this is a really long app name",
+                        AppName = new string('a', AppData.MaxNameLength + 1),
                     }
                 )
             );
@@ -617,7 +1025,7 @@ namespace BTCPayServer.Tests
             {
                 await client.GetApp("some random ID lol");
             });
-            await AssertHttpError(404, async () =>
+            await AssertHttpError(403, async () =>
             {
                 await client.GetCrowdfundApp("some random ID lol");
             });
@@ -635,6 +1043,11 @@ namespace BTCPayServer.Tests
             Assert.Equal(app.Title, retrievedCfApp.Title);
             Assert.Equal("test description", retrievedCfApp.Description);
             Assert.False(retrievedCfApp.Archived);
+
+            var otherUser = tester.NewAccount();
+            await otherUser.RegisterAsync();
+            var otherClient = await otherUser.CreateClient(Policies.CanViewStoreSettings);
+            await AssertPermissionError(Policies.CanViewStoreSettings, () => otherClient.GetCrowdfundApp(app.Id));
 
             // Full update: client GETs, modifies, then PUTs
             retrievedCfApp = await client.UpdateCrowdfundApp(
@@ -1102,6 +1515,29 @@ namespace BTCPayServer.Tests
             await user1Client.CreateUser(
                 new CreateApplicationUserRequest() { Email = "test8@gmail.com", Password = "afewfoiewiou" });
 
+            var zeroPermissionClient = await user1Acc.CreateClient(Array.Empty<string>());
+            foreach (var requiresConfirmedEmail in new[] { false, true })
+            {
+                await settings.UpdateSetting(new PoliciesSettings { LockSubscription = false, RequiresConfirmedEmail = requiresConfirmedEmail });
+                foreach (var sendInvitationEmail in new[] { false, true })
+                {
+                    foreach (var client in new[] { adminClient, zeroPermissionClient })
+                    {
+                        var invited = await client.CreateUser(new CreateApplicationUserRequest
+                        {
+                            Email = $"{Guid.NewGuid():N}@example.com",
+                            SendInvitationEmail = sendInvitationEmail
+                        });
+                        Assert.Equal(requiresConfirmedEmail, invited.RequiresEmailConfirmation);
+                        Assert.False(invited.EmailConfirmed);
+                        if (client == adminClient || !requiresConfirmedEmail)
+                            Assert.NotNull(invited.InvitationUrl);
+                        else
+                            Assert.Null(invited.InvitationUrl);
+                    }
+                }
+            }
+
             // But not an admin
             await AssertHttpError(403,
                 async () => await user1Client.CreateUser(new CreateApplicationUserRequest()
@@ -1134,6 +1570,15 @@ namespace BTCPayServer.Tests
             await tester.StartAsync();
             var unauthClient = new BTCPayServerClient(tester.PayTester.ServerUri);
 
+            await AssertValidationError(["Name", "ImageUrl"], () =>
+                unauthClient.CreateUser(new CreateApplicationUserRequest
+                {
+                    Email = "oversized-profile@gmail.com",
+                    Password = "abceudhqw",
+                    Name = new string('A', 51),
+                    ImageUrl = new string('B', 2049)
+                }));
+
             // We have no admin, so it should work
             var user = await unauthClient.CreateUser(
                 new CreateApplicationUserRequest { Email = "test@gmail.com", Password = "abceudhqw" });
@@ -1161,7 +1606,7 @@ namespace BTCPayServer.Tests
             // Duplicate email
             await AssertValidationError(["Email"],
                 async () => await adminClient.UpdateCurrentUser(
-                    new UpdateApplicationUserRequest { Email = "test@gmail.com" }));
+                    new UpdateApplicationUserRequest { Email = "test@gmail.com", CurrentPassword = "abceudhqw" }));
 
             // Invalid current password
             await AssertValidationError(["CurrentPassword"],
@@ -1181,6 +1626,138 @@ namespace BTCPayServer.Tests
             Assert.Equal("administrator@gmail.com", changed.Email);
             Assert.Equal("Changed Admin", changed.Name);
             Assert.Equal("avatar.jpg", changed.ImageUrl);
+            await AssertValidationError(["Name", "ImageUrl"], () =>
+                adminClient.UpdateCurrentUser(new UpdateApplicationUserRequest
+                {
+                    Name = new string('A', 51),
+                    ImageUrl = new string('B', 2049)
+                }));
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task MarkPayoutIsScopedToStore()
+        {
+            // The payout mark/mark-paid endpoints used to authorize CanManagePayouts against the
+            // {storeId} in the route while resolving the payout by id alone, letting a key manage
+            // another store's payout. The payoutId route->store scope now makes the permission
+            // handler resolve (and authorize against) the payout's real store, so cross-store
+            // access is rejected on both the legacy and the flattened routes.
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+
+            // --- Victim store with a real, approved (AwaitingPayment) on-chain payout ---
+            var victim = tester.NewAccount();
+            await victim.RegisterAsync();
+            await victim.CreateStoreAsync();
+            var victimStoreId = (await victim.RegisterDerivationSchemeAsync("BTC", importKeysToNBX: true)).StoreId;
+            var victimClient = await victim.CreateClient();
+            var victimKeyClient = await victim.CreateClient(Policies.CanManagePayouts);
+            var address = await tester.ExplorerNode.GetNewAddressAsync();
+            var victimPayout = await victimClient.CreatePayout(victimStoreId, new CreatePayoutThroughStoreRequest()
+            {
+                Approved = true,
+                PayoutMethodId = "BTC",
+                Amount = 0.0001m,
+                Destination = address.ToString()
+            });
+            Assert.Equal(PayoutState.AwaitingPayment, victimPayout.State);
+
+            // --- Attacker: a separate, NON-admin account that owns only its own store. ---
+            // Its key genuinely has CanManagePayouts on the attacker store ONLY.
+            var attacker = tester.NewAccount();
+            await attacker.RegisterAsync();
+            await attacker.CreateStoreAsync();
+            var attackerClient = await attacker.CreateClient(Policies.CanManagePayouts);
+
+            // Sanity: the attacker has NO legitimate access to the victim's payout.
+            Assert.DoesNotContain(victimPayout.Id,
+                (await attackerClient.GetStorePayouts(attacker.StoreId, true)).Select(p => p.Id));
+            await AssertHttpError(403, async () => await attackerClient.GetStorePayout(victimPayout.Id));
+
+            // --- The attack via the flattened route: the permission handler resolves the store
+            // from the payout id, sees the attacker isn't authorized on it, and forbids it. ---
+            await AssertHttpError(403, async () => await attackerClient.MarkPayout(victimPayout.Id,
+                new MarkPayoutRequest()
+                {
+                    State = PayoutState.InProgress,
+                    PaymentProof = JObject.FromObject(new { proofType = "external-proof", id = "attacker-was-here" })
+                }));
+            await AssertHttpError(403, async () => await attackerClient.MarkPayoutPaid(victimPayout.Id));
+            // The legacy /stores/{attackerStore}/... route is still protected: the payout's real
+            // store no longer matches the route store, so the handler forbids it there too.
+            Assert.Equal(HttpStatusCode.Forbidden,
+                (await PostRaw(tester, attackerClient.APIKey, $"api/v1/stores/{attacker.StoreId}/payouts/{victimPayout.Id}/mark-paid")).StatusCode);
+
+            // The victim's payout is untouched by the cross-store attempts.
+            var afterAttack = await victimKeyClient.GetStorePayout(victimPayout.Id);
+            Assert.Equal(PayoutState.AwaitingPayment, afterAttack.State);
+            Assert.Null(afterAttack.PaymentProof);
+
+            // No regression: the legitimate owner can still mark its own payout via the flattened route...
+            await victimKeyClient.MarkPayout(victimPayout.Id, new MarkPayoutRequest()
+            {
+                State = PayoutState.InProgress,
+                PaymentProof = JObject.FromObject(new { proofType = "external-proof", id = "legit" })
+            });
+            var legit = await victimKeyClient.GetStorePayout(victimPayout.Id);
+            Assert.Equal(PayoutState.InProgress, legit.State);
+            Assert.True(legit.PaymentProof.TryGetValue("id", out var legitId));
+            Assert.Equal("legit", legitId);
+
+            // ...and the legacy /stores/{victimStore}/... route still works for its owner.
+            Assert.Equal(HttpStatusCode.OK,
+                (await PostRaw(tester, victimKeyClient.APIKey, $"api/v1/stores/{victimStoreId}/payouts/{victimPayout.Id}/mark-paid")).StatusCode);
+            Assert.Equal(PayoutState.Completed, (await victimKeyClient.GetStorePayout(victimPayout.Id)).State);
+        }
+
+        private static async Task<HttpResponseMessage> PostRaw(ServerTester tester, string apiKey, string path)
+        {
+            using var http = new HttpClient();
+            var req = new HttpRequestMessage(HttpMethod.Post, new Uri(tester.PayTester.ServerUri, path));
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("token", apiKey);
+            return await http.SendAsync(req);
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task ApprovePayoutRateRuleRequiresPullPaymentPermission()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var acc = tester.NewAccount();
+            await acc.RegisterAsync();
+            await acc.CreateStoreAsync();
+            var storeId = (await acc.RegisterDerivationSchemeAsync("BTC", importKeysToNBX: true)).StoreId;
+            var client = await acc.CreateClient();
+            var payoutsClient = await acc.CreateClient(Policies.CanManagePayouts);
+            var pp = await client.CreatePullPayment(storeId, new CreatePullPaymentRequest()
+            {
+                Name = "Test USD",
+                Amount = 5000m,
+                Currency = "USD",
+                PayoutMethods = new[] { "BTC" }
+            });
+            var address = await tester.ExplorerNode.GetNewAddressAsync();
+            var payout = await client.CreatePayout(pp.Id, new CreatePayoutRequest()
+            {
+                Destination = address.ToString(),
+                PayoutMethodId = "BTC"
+            });
+
+            await AssertHttpError(403, async () => await payoutsClient.ApprovePayout(payout.Id, new ApprovePayoutRequest()
+            {
+                Revision = payout.Revision,
+                RateRule = "1"
+            }));
+
+            // Without an explicit rate the payouts permission alone still approves, at the store rate.
+            var approved = await payoutsClient.ApprovePayout(payout.Id, new ApprovePayoutRequest()
+            {
+                Revision = payout.Revision
+            });
+            Assert.Equal(PayoutState.AwaitingPayment, approved.State);
+            Assert.Equal(1.0m, approved.PayoutAmount);
         }
 
         [Fact(Timeout = TestTimeout)]
@@ -1205,13 +1782,13 @@ namespace BTCPayServer.Tests
             });
             await AssertAPIError("invalid-state", async () =>
             {
-                await client.MarkPayout(storeId, payout.Id, new MarkPayoutRequest() { State = PayoutState.Completed });
+                await client.MarkPayout(payout.Id, new MarkPayoutRequest() { State = PayoutState.Completed });
 
             });
 
-            await client.ApprovePayout(storeId, payout.Id, new ApprovePayoutRequest());
+            await client.ApprovePayout(payout.Id, new ApprovePayoutRequest());
 
-            await client.MarkPayout(storeId, payout.Id, new MarkPayoutRequest() { State = PayoutState.Completed });
+            await client.MarkPayout(payout.Id, new MarkPayoutRequest() { State = PayoutState.Completed });
             Assert.Equal(PayoutState.Completed, (await client.GetStorePayouts(storeId, false)).Single(data => data.Id == payout.Id).State);
             Assert.Null((await client.GetStorePayouts(storeId, false)).Single(data => data.Id == payout.Id).PaymentProof);
 
@@ -1219,7 +1796,7 @@ namespace BTCPayServer.Tests
             {
                 await AssertAPIError("invalid-state", async () =>
                 {
-                    await client.MarkPayout(storeId, payout.Id, new MarkPayoutRequest() { State = state });
+                    await client.MarkPayout(payout.Id, new MarkPayoutRequest() { State = state });
                 });
             }
             payout = await client.CreatePayout(storeId, new CreatePayoutThroughStoreRequest()
@@ -1230,12 +1807,12 @@ namespace BTCPayServer.Tests
                 Destination = address.ToString()
             });
 
-            payout = await client.GetStorePayout(storeId, payout.Id);
+            payout = await client.GetStorePayout(payout.Id);
             Assert.NotNull(payout);
             Assert.Equal(PayoutState.AwaitingPayment, payout.State);
             await AssertValidationError(new[] { "PaymentProof" }, async () =>
               {
-                  await client.MarkPayout(storeId, payout.Id, new MarkPayoutRequest()
+                  await client.MarkPayout(payout.Id, new MarkPayoutRequest()
                   {
                       State = PayoutState.Completed,
                       PaymentProof = JObject.FromObject(new
@@ -1244,7 +1821,7 @@ namespace BTCPayServer.Tests
                       })
                   });
               });
-            await client.MarkPayout(storeId, payout.Id, new MarkPayoutRequest()
+            await client.MarkPayout(payout.Id, new MarkPayoutRequest()
             {
                 State = PayoutState.InProgress,
                 PaymentProof = JObject.FromObject(new
@@ -1252,13 +1829,13 @@ namespace BTCPayServer.Tests
                     proofType = "external-proof"
                 })
             });
-            payout = await client.GetStorePayout(storeId, payout.Id);
+            payout = await client.GetStorePayout(payout.Id);
             Assert.NotNull(payout);
             Assert.Equal(PayoutState.InProgress, payout.State);
             Assert.True(payout.PaymentProof.TryGetValue("proofType", out var savedType));
             Assert.Equal("external-proof", savedType);
 
-            await client.MarkPayout(storeId, payout.Id, new MarkPayoutRequest()
+            await client.MarkPayout(payout.Id, new MarkPayoutRequest()
             {
                 State = PayoutState.AwaitingPayment,
                 PaymentProof = JObject.FromObject(new
@@ -1268,12 +1845,12 @@ namespace BTCPayServer.Tests
                     link = "proof.com"
                 })
             });
-            payout = await client.GetStorePayout(storeId, payout.Id);
+            payout = await client.GetStorePayout(payout.Id);
             Assert.NotNull(payout);
             Assert.Null(payout.PaymentProof);
             Assert.Equal(PayoutState.AwaitingPayment, payout.State);
 
-            await client.MarkPayout(storeId, payout.Id, new MarkPayoutRequest()
+            await client.MarkPayout(payout.Id, new MarkPayoutRequest()
             {
                 State = PayoutState.Completed,
                 PaymentProof = JObject.FromObject(new
@@ -1283,7 +1860,7 @@ namespace BTCPayServer.Tests
                     link = "proof.com"
                 })
             });
-            payout = await client.GetStorePayout(storeId, payout.Id);
+            payout = await client.GetStorePayout(payout.Id);
             Assert.NotNull(payout);
             Assert.Equal(PayoutState.Completed, payout.State);
             Assert.True(payout.PaymentProof.TryGetValue("proofType", out savedType));
@@ -1318,12 +1895,35 @@ namespace BTCPayServer.Tests
             Assert.Equal("A", newStore.Name);
 
             // validate
-            await AssertValidationError(["CssUrl", "LogoUrl", "BrandColor"], async () =>
+            await AssertValidationError(["CssUrl", "LogoUrl", "BrandColor", "SupportUrl", "Website"], async () =>
                 await client.UpdateStore(newStore.Id, new UpdateStoreRequest
                 {
                     CssUrl = "style.css",
                     LogoUrl = "logo.svg",
+                    SupportUrl = "javascript:document.body.dataset.pwned=1",
+                    Website = "javascript:document.body.dataset.pwned=1",
                     BrandColor = "invalid"
+                }));
+            await AssertValidationError(["CssUrl", "LogoUrl", "Website"], async () =>
+                await client.UpdateStore(newStore.Id, new UpdateStoreRequest
+                {
+                    CssUrl = "https://example.org/" + new string('a', 1_000_000),
+                    LogoUrl = "https://example.org/" + new string('a', 1_000_000),
+                    Website = "https://example.org/" + new string('a', 1_000_000)
+                }));
+            await AssertValidationError(["InvoiceExpiration", "DisplayExpirationTimer", "MonitoringExpiration"], async () =>
+                await client.UpdateStore(newStore.Id, new UpdateStoreRequest
+                {
+                    InvoiceExpiration = TimeSpan.Zero,
+                    DisplayExpirationTimer = TimeSpan.Zero,
+                    MonitoringExpiration = TimeSpan.Zero
+                }));
+            await AssertValidationError(["InvoiceExpiration", "DisplayExpirationTimer", "MonitoringExpiration"], async () =>
+                await client.UpdateStore(newStore.Id, new UpdateStoreRequest
+                {
+                    InvoiceExpiration = TimeSpan.FromDays(25),
+                    DisplayExpirationTimer = TimeSpan.FromDays(25),
+                    MonitoringExpiration = TimeSpan.FromDays(25)
                 }));
 
             //update store
@@ -1336,6 +1936,7 @@ namespace BTCPayServer.Tests
                 LogoUrl = "https://example.org/logo.svg",
                 BrandColor = "#003366",
                 ApplyBrandColorToBackend = true,
+                AllowZeroAmountInvoices = true,
                 PaymentMethodCriteria = new List<PaymentMethodCriteriaData>
             {
                 new()
@@ -1352,6 +1953,7 @@ namespace BTCPayServer.Tests
             Assert.Equal("https://example.org/logo.svg", updatedStore.LogoUrl);
             Assert.Equal("#003366", updatedStore.BrandColor);
             Assert.True(updatedStore.ApplyBrandColorToBackend);
+            Assert.True(updatedStore.AllowZeroAmountInvoices);
             var s = (await client.GetStore(newStore.Id));
             Assert.Equal("B", s.Name);
             var pmc = Assert.Single(s.PaymentMethodCriteria);
@@ -1436,6 +2038,7 @@ namespace BTCPayServer.Tests
             tester.PayTester.HostEnvironment = Environments.Production;
             await tester.StartAsync();
             var user = tester.NewAccount();
+            user.Password = "Kitten0@:with:colons";
             await user.GrantAccessAsync();
             await user.MakeAdmin();
             var clientProfile = await user.CreateClient(Policies.CanModifyProfile);
@@ -1501,6 +2104,27 @@ namespace BTCPayServer.Tests
                                                         WHERE "Id"=@id
                                                         """, new{ id = user.UserId });
 
+            var basicAuthDisabled = await AssertEx.AssertApiError(401, "unauthenticated",
+                () => clientBasic.GetCurrentUser());
+            Assert.Equal("Basic authentication failed", basicAuthDisabled.Message);
+
+            var updatedUser = await clientProfile.UpdateCurrentUser(new UpdateApplicationUserRequest
+            {
+                AllowGreenfieldBasicAuth = true
+            });
+            Assert.True(updatedUser.AllowGreenfieldBasicAuth);
+            Assert.True((await clientBasic.GetCurrentUser()).AllowGreenfieldBasicAuth);
+
+            updatedUser = await clientProfile.UpdateCurrentUser(new UpdateApplicationUserRequest
+            {
+                AllowGreenfieldBasicAuth = false
+            });
+            Assert.False(updatedUser.AllowGreenfieldBasicAuth);
+            await clientProfile.UpdateCurrentUser(new UpdateApplicationUserRequest
+            {
+                AllowGreenfieldBasicAuth = true
+            });
+
             var err = await AssertEx.AssertApiError(401, "unauthenticated", async () =>
             {
                 for (var i = 0; i < 10; i++)
@@ -1508,7 +2132,7 @@ namespace BTCPayServer.Tests
                     await clientBasic.GetCurrentUser();
                 }
             });
-            Assert.Contains("Rate limited", err.Message);
+            Assert.Equal("Basic authentication failed", err.Message);
         }
 
         [Fact(Timeout = TestTimeout)]
@@ -1647,14 +2271,52 @@ namespace BTCPayServer.Tests
             });
         }
 
+        [Theory(Timeout = TestTimeout)]
+        [InlineData("BTC")]
+        [InlineData("btc")]
+        [Trait("Integration", "Integration")]
+        [Trait("Lightning", "Lightning")]
+        public async Task CanRefundCustomLightningAmount(string currency)
+        {
+            using var tester = CreateServerTester();
+            tester.PayTester.DisableSSRFProtection = true;
+            tester.ActivateLightning(LightningTestImplementation.LND);
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync(true);
+            await user.RegisterLightningNodeAsync("BTC", LightningTestImplementation.LND);
+            var client = await user.CreateClient();
+            var invoice = await client.CreateInvoice(user.StoreId, new CreateInvoiceRequest
+            {
+                Amount = 5000m,
+                Currency = "USD"
+            });
+            await client.MarkInvoiceStatus(invoice.Id, new MarkInvoiceStatusRequest { Status = InvoiceStatus.Settled });
+
+            var refund = await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest
+            {
+                PayoutMethods = ["BTC-LN"],
+                RefundVariant = RefundVariant.Custom,
+                CustomAmount = 0.00123456789m,
+                CustomCurrency = currency,
+                SubtractPercentage = 10
+            });
+            Assert.Equal(0.00111111110m, refund.Amount);
+        }
+
         [Fact(Timeout = TestTimeout)]
         [Trait("Integration", "Integration")]
         public async Task CanRefundInvoice()
         {
+            // RefundInvoiceRequest.PayoutMethodId is deprecated in favor of PayoutMethods, but is
+            // still exercised throughout this test to guarantee backward compatibility.
+#pragma warning disable CS0618 // Type or member is obsolete
             using var tester = CreateServerTester();
+            tester.PayTester.DisableSSRFProtection = true;
             await tester.StartAsync();
             var user = tester.NewAccount();
             await user.RegisterDerivationSchemeAsync("BTC");
+            await user.SetupWebhook();
             var client = await user.CreateClient();
             var store = await client.GetStore(user.StoreId);
             Assert.Equal(TimeSpan.FromDays(30.0), store.RefundBOLT11Expiration);
@@ -1707,8 +2369,25 @@ namespace BTCPayServer.Tests
                 Status = InvoiceStatus.Settled
             });
 
+            var validationError = await AssertValidationError(new[] { "RefundVariant" }, async () =>
+            {
+                await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest
+                {
+                    PayoutMethodId = method.PaymentMethodId,
+                    RefundVariant = RefundVariant.RateThen
+                });
+            });
+            Assert.Contains("no settled payments", validationError.Message, StringComparison.OrdinalIgnoreCase);
+
+            await tester.ExplorerNode.GenerateAsync(5);
+            await TestUtils.EventuallyAsync(async () =>
+            {
+                var refundData = await client.GetInvoiceRefundTriggerData(invoice.Id, method.PaymentMethodId);
+                Assert.Equal(amount, refundData.PaymentAmountThen);
+            });
+
             // test validation for the payment method
-            var validationError = await AssertValidationError(new[] { "PayoutMethodId" }, async () =>
+            validationError = await AssertValidationError(new[] { "PayoutMethodId" }, async () =>
             {
                 await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest()
                 {
@@ -1730,7 +2409,19 @@ namespace BTCPayServer.Tests
             Assert.Equal(1, pp.Amount);
             Assert.Equal(pp.Name, $"Refund {invoice.Id}");
 
+            // a further non-Custom refund is refused while that one is still open
+            validationError = await AssertValidationError(new[] { "RefundVariant" }, async () =>
+            {
+                await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest()
+                {
+                    PayoutMethodId = method.PaymentMethodId,
+                    RefundVariant = RefundVariant.RateThen
+                });
+            });
+            Assert.Contains("already has a refund", validationError.Message, StringComparison.OrdinalIgnoreCase);
+
             // test RefundVariant.CurrentRate
+            await client.ArchivePullPayment(pp.Id);
             pp = await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest()
             {
                 PayoutMethodId = method.PaymentMethodId,
@@ -1741,6 +2432,7 @@ namespace BTCPayServer.Tests
             Assert.Equal(1, pp.Amount);
 
             // test RefundVariant.Fiat
+            await client.ArchivePullPayment(pp.Id);
             pp = await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest()
             {
                 PayoutMethodId = method.PaymentMethodId,
@@ -1751,6 +2443,7 @@ namespace BTCPayServer.Tests
             Assert.False(pp.AutoApproveClaims);
             Assert.Equal(5000, pp.Amount);
             Assert.Equal("my test name", pp.Name);
+            var fiatRefundId = pp.Id;
 
             // test RefundVariant.Custom
             validationError = await AssertValidationError(new[] { "CustomAmount", "CustomCurrency" }, async () =>
@@ -1774,6 +2467,7 @@ namespace BTCPayServer.Tests
             Assert.Equal("JPY", pp.Currency);
             Assert.False(pp.AutoApproveClaims);
             Assert.Equal(69420, pp.Amount);
+            var customRefundId = pp.Id;
 
             // should auto-approve if currencies match
             pp = await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest()
@@ -1784,6 +2478,20 @@ namespace BTCPayServer.Tests
                 CustomCurrency = "BTC"
             });
             Assert.True(pp.AutoApproveClaims);
+            var customBtcRefundId = pp.Id;
+
+            // the subtracted percentage is rounded to the custom currency, not to the payment method
+            pp = await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest()
+            {
+                PayoutMethodId = method.PaymentMethodId,
+                RefundVariant = RefundVariant.Custom,
+                CustomAmount = 69420,
+                CustomCurrency = "JPY",
+                SubtractPercentage = 33
+            });
+            Assert.Equal("JPY", pp.Currency);
+            Assert.Equal(46511m, pp.Amount);
+            await client.ArchivePullPayment(customBtcRefundId);
 
             // test subtract percentage
             validationError = await AssertValidationError(new[] { "SubtractPercentage" }, async () =>
@@ -1797,7 +2505,21 @@ namespace BTCPayServer.Tests
             });
             Assert.Contains("SubtractPercentage: Percentage must be a numeric value between 0 and 100", validationError.Message);
 
+            validationError = await AssertValidationError(new[] { "RefundVariant" }, async () =>
+            {
+                await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest
+                {
+                    PayoutMethodId = method.PaymentMethodId,
+                    RefundVariant = RefundVariant.RateThen,
+                    SubtractPercentage = 100
+                });
+            });
+            Assert.Contains("Refund amount must be greater than 0", validationError.Message);
+
             // should auto-approve
+            await client.ArchivePullPayment(fiatRefundId);
+            await client.ArchivePullPayment(customRefundId);
+            await client.ArchivePullPayment(pp.Id);
             pp = await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest
             {
                 PayoutMethodId = method.PaymentMethodId,
@@ -1860,6 +2582,7 @@ namespace BTCPayServer.Tests
             Assert.Equal(method.Due, pp.Amount);
 
             // once more with subtract percentage
+            await client.ArchivePullPayment(pp.Id);
             pp = await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest
             {
                 PayoutMethodId = method.PaymentMethodId,
@@ -1880,6 +2603,128 @@ namespace BTCPayServer.Tests
             });
             Assert.Equal(1.0m, refund.Amount);
             Assert.Equal("BTC", refund.Currency);
+
+            // Verify that the InvoiceRefund webhook event is fired when a refund is created
+            await user.AssertHasWebhookEvent(WebhookEventType.InvoiceRefund, (WebhookInvoiceRefundEvent x) =>
+            {
+                Assert.Equal(invoice.Id, x.InvoiceId);
+                Assert.Equal(refund.Id, x.PullPaymentId);
+            });
+#pragma warning restore CS0618 // Type or member is obsolete
+
+            // The new `payoutMethods` array supersedes the deprecated single `payoutMethodId`.
+            invoice = await client.CreateInvoice(user.StoreId, new CreateInvoiceRequest { Amount = 5000.0m, Currency = "USD" });
+            await client.MarkInvoiceStatus(invoice.Id, new MarkInvoiceStatusRequest { Status = InvoiceStatus.Settled });
+
+            refund = await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest
+            {
+                PayoutMethods = new[] { method.PaymentMethodId },
+                RefundVariant = RefundVariant.CurrentRate
+            });
+            Assert.Equal(1.0m, refund.Amount);
+            Assert.Equal("BTC", refund.Currency);
+
+            // Invalid entries in `payoutMethods` are reported under the `PayoutMethods` key.
+            validationError = await AssertValidationError(new[] { "PayoutMethods" }, async () =>
+            {
+                await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest
+                {
+                    PayoutMethods = new[] { "fake payment method" },
+                    RefundVariant = RefundVariant.CurrentRate
+                });
+            });
+            Assert.Contains("PayoutMethods: Please select one of the payment methods which were available for the original invoice", validationError.Message);
+
+            // A mix of valid and invalid entries is rejected: the invalid entry is reported and the
+            // request is not silently truncated to the valid subset.
+            validationError = await AssertValidationError(new[] { "PayoutMethods" }, async () =>
+            {
+                await client.RefundInvoice(invoice.Id, new RefundInvoiceRequest
+                {
+                    PayoutMethods = new[] { method.PaymentMethodId, "fake payment method" },
+                    RefundVariant = RefundVariant.CurrentRate
+                });
+            });
+            Assert.Contains("Invalid or unsupported payout method: fake payment method", validationError.Message);
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task CreateInvoiceRespectsAllowZeroAmountInvoicesSetting()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+
+            await user.RegisterAsync(true);
+            await user.CreateStoreAsync();
+            await user.RegisterDerivationSchemeAsync("BTC");
+
+            var client = await user.CreateClient(Policies.Unrestricted);
+            var store = await client.GetStore(user.StoreId);
+            Assert.False(store.AllowZeroAmountInvoices);
+            store.PaymentMethodCriteria =
+            [
+                new PaymentMethodCriteriaData
+                {
+                    Amount = 5,
+                    Above = true,
+                    PaymentMethodId = "BTC",
+                    CurrencyCode = "USD"
+                }
+            ];
+            await client.UpdateStore(store.Id, JObject.FromObject(store).ToObject<UpdateStoreRequest>());
+
+            await AssertHttpError(400, async () =>
+                await client.CreateInvoice(user.StoreId, new CreateInvoiceRequest { Amount = 0, Currency = "USD" }));
+
+            var invoice = await client.CreateInvoice(user.StoreId, new CreateInvoiceRequest { Amount = 5, Currency = "USD" });
+            Assert.Single(await client.GetInvoicePaymentMethods(invoice.Id));
+
+            store = await client.GetStore(user.StoreId);
+            store.AllowZeroAmountInvoices = true;
+            await client.UpdateStore(store.Id, JObject.FromObject(store).ToObject<UpdateStoreRequest>());
+
+            invoice = await client.CreateInvoice(user.StoreId, new CreateInvoiceRequest { Amount = 0, Currency = "USD" });
+            Assert.Empty(await client.GetInvoicePaymentMethods(invoice.Id));
+        }
+
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task CanReadRecordedInvoiceRates()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync();
+            await user.RegisterDerivationSchemeAsync("BTC");
+            var client = await user.CreateClient(Policies.Unrestricted);
+            var viewOnly = await user.CreateClient(Policies.CanViewInvoices);
+
+            var store = await client.GetStore(user.StoreId);
+            store.DefaultCurrency = "NOK";
+            store.AdditionalTrackedRates = ["CAD"];
+            await client.UpdateStore(store.Id, store);
+            var configuration = new StoreRateConfiguration
+            {
+                IsCustomScript = true,
+                EffectiveScript = "BTC_NOK = 1100000.25; BTC_CAD = 95000.50;"
+            };
+            await client.UpdateStoreRateConfiguration(store.Id, configuration);
+
+            var invoice = await client.CreateInvoice(store.Id, new CreateInvoiceRequest { Currency = "BTC", Amount = 0.001m });
+            configuration.EffectiveScript = "BTC_NOK = 1200000; BTC_CAD = 100000;";
+            await client.UpdateStoreRateConfiguration(store.Id, configuration);
+
+            var single = await viewOnly.GetInvoice(invoice.Id);
+            var listed = Assert.Single(await viewOnly.GetInvoices(store.Id));
+            foreach (var result in new[] { single, listed })
+            {
+                Assert.Equal(1m, result.Rates["BTC_BTC"]);
+                Assert.Equal(1100000.25m, result.Rates["BTC_NOK"]);
+                Assert.Equal(95000.50m, result.Rates["BTC_CAD"]);
+                Assert.DoesNotContain("BTC_USD", result.Rates.Keys);
+            }
         }
 
         [Fact(Timeout = TestTimeout)]
@@ -1887,6 +2732,7 @@ namespace BTCPayServer.Tests
         public async Task InvoiceTests()
         {
             using var tester = CreateServerTester();
+            tester.PayTester.DisableSSRFProtection = true;
             await tester.StartAsync();
             var user = tester.NewAccount();
 
@@ -1899,13 +2745,14 @@ namespace BTCPayServer.Tests
             await user.SetupWebhook();
             var client = await user.CreateClient(Policies.Unrestricted);
             var viewOnly = await user.CreateClient(Policies.CanViewInvoices);
+            var statusOnly = await user.CreateClient(Policies.CanManageInvoiceStatus);
 
             //create
 
             //validation errors
-            await AssertValidationError(new[] { nameof(CreateInvoiceRequest.Amount), $"{nameof(CreateInvoiceRequest.Checkout)}.{nameof(CreateInvoiceRequest.Checkout.PaymentTolerance)}", $"{nameof(CreateInvoiceRequest.Checkout)}.{nameof(CreateInvoiceRequest.Checkout.PaymentMethods)}[0]" }, async () =>
+            await AssertValidationError(new[] { nameof(CreateInvoiceRequest.Amount), $"{nameof(CreateInvoiceRequest.Checkout)}.{nameof(CreateInvoiceRequest.Checkout.PaymentTolerance)}", $"{nameof(CreateInvoiceRequest.Checkout)}.{nameof(CreateInvoiceRequest.Checkout.PaymentMethods)}[0]", $"{nameof(CreateInvoiceRequest.Checkout)}.{nameof(CreateInvoiceRequest.Checkout.RedirectURL)}" }, async () =>
             {
-                await client.CreateInvoice(user.StoreId, new CreateInvoiceRequest { Amount = -1, Checkout = new CreateInvoiceRequest.CheckoutOptions { PaymentTolerance = -2, PaymentMethods = new[] { "jasaas_sdsad" } } });
+                await client.CreateInvoice(user.StoreId, new CreateInvoiceRequest { Amount = -1, Checkout = new CreateInvoiceRequest.CheckoutOptions { PaymentTolerance = -2, PaymentMethods = new[] { "jasaas_sdsad" }, RedirectURL = "javascript:alert(document.domain)" } });
             });
 
             await AssertHttpError(403, async () =>
@@ -1936,6 +2783,12 @@ namespace BTCPayServer.Tests
             Assert.Single(invoices);
             Assert.NotNull(invoices.First().PaymentMethods);
             Assert.Equal(newInvoice.Id, invoices.First().Id);
+
+            //get single invoice, payment methods excluded by default and included on demand
+            var singleInvoice = await viewOnly.GetInvoice(newInvoice.Id);
+            Assert.Empty(singleInvoice.PaymentMethods);
+            singleInvoice = await viewOnly.GetInvoice(newInvoice.Id, includePaymentMethods: true);
+            Assert.NotEmpty(singleInvoice.PaymentMethods);
 
             invoices = await viewOnly.GetInvoices(user.StoreId, textSearch: "Banana");
             Assert.NotNull(invoices);
@@ -2027,17 +2880,21 @@ namespace BTCPayServer.Tests
                 new CreateInvoiceRequest { Currency = "USD", Amount = 1 });
             Assert.Contains(InvoiceStatus.Settled, newInvoice.AvailableStatusesForManualMarking);
             Assert.Contains(InvoiceStatus.Invalid, newInvoice.AvailableStatusesForManualMarking);
-            await client.MarkInvoiceStatus(newInvoice.Id, new MarkInvoiceStatusRequest()
+            await AssertHttpError(403, () => viewOnly.MarkInvoiceStatus(newInvoice.Id, new MarkInvoiceStatusRequest
+            {
+                Status = InvoiceStatus.Settled
+            }));
+            await statusOnly.MarkInvoiceStatus(newInvoice.Id, new MarkInvoiceStatusRequest()
             {
                 Status = InvoiceStatus.Settled
             });
-            newInvoice = await client.GetInvoice(newInvoice.Id);
+            newInvoice = await statusOnly.GetInvoice(newInvoice.Id);
 
             Assert.DoesNotContain(InvoiceStatus.Settled, newInvoice.AvailableStatusesForManualMarking);
             Assert.Contains(InvoiceStatus.Invalid, newInvoice.AvailableStatusesForManualMarking);
             newInvoice = await client.CreateInvoice(user.StoreId,
                 new CreateInvoiceRequest { Currency = "USD", Amount = 1 });
-            await client.MarkInvoiceStatus(newInvoice.Id, new MarkInvoiceStatusRequest()
+            await statusOnly.MarkInvoiceStatus(newInvoice.Id, new MarkInvoiceStatusRequest()
             {
                 Status = InvoiceStatus.Invalid
             });
@@ -2050,7 +2907,7 @@ namespace BTCPayServer.Tests
             Assert.DoesNotContain(InvoiceStatus.Invalid, newInvoice.AvailableStatusesForManualMarking);
             await AssertHttpError(403, async () =>
             {
-                await viewOnly.UpdateInvoice(invoice.Id,
+                await statusOnly.UpdateInvoice(invoice.Id,
                     new UpdateInvoiceRequest
                     {
                         Metadata = metadataForUpdate
@@ -2137,7 +2994,6 @@ namespace BTCPayServer.Tests
                     Amount = 1,
                     Checkout = new CreateInvoiceRequest.CheckoutOptions
                     {
-                        DefaultLanguage = "it-it ",
                         RedirectURL = "http://toto.com/lol"
                     }
                 });
@@ -2147,26 +3003,7 @@ namespace BTCPayServer.Tests
             Assert.EndsWith($"/i/{newInvoice.Id}", newInvoice.CheckoutLink);
             var controller = tester.PayTester.GetController<UIInvoiceController>(user.UserId, user.StoreId);
             var model = (CheckoutModel)((ViewResult)await controller.Checkout(newInvoice.Id)).Model;
-            Assert.Equal("it-IT", model.DefaultLang);
             Assert.Equal("http://toto.com/lol", model.MerchantRefLink);
-
-            var langs = tester.PayTester.GetService<LanguageService>();
-            foreach (var match in new[] { "it", "it-IT", "it-LOL" })
-            {
-                Assert.Equal("it-IT", langs.FindLanguage(match).Code);
-            }
-            foreach (var match in new[] { "pt-BR" })
-            {
-                Assert.Equal("pt-BR", langs.FindLanguage(match).Code);
-            }
-            foreach (var match in new[] { "en", "en-US" })
-            {
-                Assert.Equal("en", langs.FindLanguage(match).Code);
-            }
-            foreach (var match in new[] { "pt", "pt-pt", "pt-PT" })
-            {
-                Assert.Equal("pt-PT", langs.FindLanguage(match).Code);
-            }
 
             //payment method activation tests
             var store = await client.GetStore(user.StoreId);
@@ -2291,10 +3128,20 @@ namespace BTCPayServer.Tests
             var accounting = await client.GetInvoiceRefundTriggerData(invoice.Id, paymentMethod.PaymentMethodId);
             Assert.NotNull(accounting);
             Assert.Equal("BTC", accounting.InvoiceCurrency);
-            Assert.Equal(0.0002M, accounting.PaymentAmountThen);
-            Assert.Equal(0.0002M, accounting.PaymentAmountNow);
-            Assert.Equal(0.0001M, accounting.OverpaidPaymentAmount);
-            Assert.True(accounting.InvoiceAmount > 0);
+            Assert.Equal(0, accounting.PaymentAmountThen);
+            Assert.Equal(0, accounting.PaymentAmountNow);
+            Assert.Equal(0, accounting.OverpaidPaymentAmount);
+            Assert.Equal(0, accounting.InvoiceAmount);
+
+            await tester.ExplorerNode.GenerateAsync(5);
+            await TestUtils.EventuallyAsync(async () =>
+            {
+                accounting = await client.GetInvoiceRefundTriggerData(invoice.Id, pm.PaymentMethodId);
+                Assert.Equal(0.0002M, accounting.PaymentAmountThen);
+                Assert.Equal(0.0002M, accounting.PaymentAmountNow);
+                Assert.Equal(0.0001M, accounting.OverpaidPaymentAmount);
+                Assert.True(accounting.InvoiceAmount > 0);
+            });
         }
 
         [Fact(Timeout = TestTimeout)]
@@ -2364,6 +3211,73 @@ namespace BTCPayServer.Tests
             Assert.Equal(2, (await client.GetNotifications(storeId: [store1.Id, store2.Id])).Count());
             Assert.Equal(2, (await client.GetNotifications()).Count());
 
+            // Paging
+            var all = (await client.GetNotifications()).ToList();
+            var secondPage = Assert.Single(await client.GetNotifications(skip: 1, take: 1));
+            Assert.Equal(all[1].Id, secondPage.Id);
+
+            await AssertHttpError(404, async () =>
+            {
+                await client.GetNotification("doesnotexist");
+            });
+
+            // Matching notifications must be selected before paging, even when other
+            // stores and notification types occur between them.
+            var sender = tester.PayTester.GetService<NotificationSender>();
+            await sender.SendNotification(new UserScope(user.UserId), new NewVersionNotification());
+            await sender.SendNotification(new UserScope(user.UserId),
+                new InvoiceEventNotification("aaaaaaab", InvoiceEvent.Confirmed, store1.Id));
+            var storeNotifications = (await client.GetNotifications(storeId: [store1.Id])).ToList();
+            Assert.Equal(2, storeNotifications.Count);
+            Assert.Equal(storeNotifications[0].Id,
+                Assert.Single(await client.GetNotifications(storeId: [store1.Id], take: 1)).Id);
+            Assert.Equal(storeNotifications[1].Id,
+                Assert.Single(await client.GetNotifications(storeId: [store1.Id], skip: 1, take: 1)).Id);
+            Assert.Equal(2, (await client.GetNotifications(storeId: [store1.Id], take: 2)).Count());
+            Assert.Empty(await client.GetNotifications(storeId: [store1.Id], skip: 2, take: 1));
+            Assert.Empty(await client.GetNotifications(storeId: [store1.Id], take: 0));
+            Assert.Equal(storeNotifications.Select(n => n.Id),
+                (await client.GetNotifications(storeId: [store1.Id.ToUpperInvariant()])).Select(n => n.Id));
+
+            // Type and localized body search are UI filters, exercised through the
+            // shared service because the API only exposes the store filter.
+            var manager = tester.PayTester.GetService<NotificationManager>();
+            foreach (var query in new[]
+                     {
+                         new NotificationsQuery { Type = ["invoicestate"] },
+                         new NotificationsQuery { Type = ["INVOICESTATE"] },
+                         new NotificationsQuery { SearchText = "aaaaa" },
+                         new NotificationsQuery { StoreIds = [store1.Id], Type = ["invoicestate"], SearchText = "aaaaa" }
+                     })
+            {
+                query.UserId = user.UserId;
+                query.Seen = false;
+                var result = await manager.GetNotifications(query);
+                var matching = result.Items;
+                Assert.True(matching.Count >= 2);
+                if (string.IsNullOrEmpty(query.SearchText))
+                    Assert.Equal(matching.Count, result.Count);
+                query.Skip = 1;
+                query.Take = 1;
+                Assert.Equal(matching[1].Id, Assert.Single((await manager.GetNotifications(query)).Items).Id);
+            }
+            Assert.Empty((await manager.GetNotifications(new NotificationsQuery
+            {
+                UserId = user.UserId,
+                Type = ["userupdate", "invoicestate"]
+            })).Items);
+
+            // Equal timestamps still have a deterministic order across pages.
+            await using (var db = tester.PayTester.GetService<ApplicationDbContextFactory>().CreateContext())
+            {
+                await db.Notifications.Where(n => n.ApplicationUserId == user.UserId)
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(n => n.Created, DateTimeOffset.UnixEpoch));
+            }
+            all = (await client.GetNotifications()).ToList();
+            Assert.Equal(all.Select(n => n.Id).OrderByDescending(id => id, StringComparer.Ordinal), all.Select(n => n.Id));
+            for (var i = 0; i < all.Count; i++)
+                Assert.Equal(all[i].Id, Assert.Single(await client.GetNotifications(skip: i, take: 1)).Id);
+
             // Settings
             var settings = await client.GetNotificationSettings();
             Assert.True(settings.Notifications.Find(n => n.Identifier == "newversion").Enabled);
@@ -2400,7 +3314,7 @@ namespace BTCPayServer.Tests
             await user.GrantAccessAsync(true);
             await user2.GrantAccessAsync(false);
 
-            var client = await user.CreateClient(Policies.CanModifyStoreSettings);
+            var client = await user.CreateClient(Policies.CanModifyStoreSettings, Policies.CanModifyServerSettings);
             var client2 = await user2.CreateClient(Policies.CanModifyStoreSettings);
             var viewOnlyClient = await user.CreateClient(Policies.CanViewStoreSettings);
             var walletViewerClient = await user.CreateClient(WalletPolicies.CanViewWallet);
@@ -2428,13 +3342,22 @@ namespace BTCPayServer.Tests
                 await viewOnlyClient.PreviewProposedStoreOnChainPaymentMethodAddresses(store.Id, "BTC", xpub);
             });
             Assert.Equal(firstAddress, (await walletSettingsClient.PreviewProposedStoreOnChainPaymentMethodAddresses(store.Id, "BTC", xpub)).Addresses.First().Address);
-            // Testing if the rewrite rule to old API path is working
-            await walletSettingsClient.SendHttpRequest($"api/v1/stores/{store.Id}/payment-methods/onchain/BTC/preview", new JObject() { ["config"] = xpub }, HttpMethod.Post);
 
             var method = await client.UpdateStorePaymentMethod(store.Id, "BTC-CHAIN", new UpdatePaymentMethodRequest() { Enabled = true, Config = JValue.CreateString(xpub)});
+            Assert.Null((await walletViewerClient.GetOnChainWalletMetadata(store.Id, "BTC")).OutputDescriptor);
             var method2 = await client.UpdateStorePaymentMethod(store.Id, "BTC-CHAIN", new UpdatePaymentMethodRequest() { Enabled = true, Config = new JObject() { ["derivationScheme"] = xpub, ["label"] = "test", ["accountKeyPath"] = "aaaaaaaa/84'/0'/0'" } });
             Assert.Equal("aaaaaaaa", method2.Config["accountKeySettings"][0]["rootFingerprint"].ToString());
             Assert.Equal("84'/0'/0'", method2.Config["accountKeySettings"][0]["accountKeyPath"].ToString());
+            var metadata = await walletViewerClient.GetOnChainWalletMetadata(store.Id, "BTC");
+            Assert.Equal("test", metadata.Label);
+            Assert.Equal(xpub, metadata.DerivationScheme);
+            Assert.StartsWith($"wpkh([aaaaaaaa/84'/0'/0']{xpub}/**)#", metadata.OutputDescriptor);
+            var accountKey = Assert.Single(metadata.AccountKeys);
+            Assert.Equal(xpub, accountKey.AccountKey);
+            Assert.Equal("aaaaaaaa", accountKey.MasterFingerprint);
+            Assert.Equal("84'/0'/0'", accountKey.AccountKeyPath);
+            await AssertPermissionError(WalletPolicies.CanViewWallet,
+                () => viewOnlyClient.GetOnChainWalletMetadata(store.Id, "BTC"));
             var method3 = await client.UpdateStorePaymentMethod(store.Id, "BTC-CHAIN", new UpdatePaymentMethodRequest() { Enabled = true, Config = new JObject() { ["derivationScheme"] = xpub } });
 
             Assert.Equal(method.ToJson(), method3.ToJson());
@@ -2523,6 +3446,15 @@ namespace BTCPayServer.Tests
             var walletViewerClient = await user.CreateClient(WalletPolicies.CanViewWallet);
             var walletId = await user.RegisterDerivationSchemeAsync("BTC", ScriptPubKeyType.Segwit, true);
 
+            var walletController = user.GetController<UIStoreOnChainWalletsController>();
+            var walletSettings = Assert.IsType<WalletSettingsViewModel>(
+                Assert.IsType<ViewResult>(await walletController.WalletSettings(user.StoreId, "BTC")).Model);
+            walletSettings.Enabled = false;
+            walletSettings.AccountKeys.Clear();
+            var invalidSettings = Assert.IsType<ViewResult>(await walletController.UpdateWalletSettings(walletSettings));
+            Assert.False(walletController.ModelState.IsValid);
+            Assert.True(Assert.IsType<WalletSettingsViewModel>(invalidSettings.Model).Enabled);
+
             //view only clients can't do jack shit with this API
             await AssertHttpError(403, async () =>
             {
@@ -2541,11 +3473,6 @@ namespace BTCPayServer.Tests
             });
             Assert.NotNull((await walletViewerClient.GetOnChainWalletReceiveAddress(walletId.StoreId, walletId.CryptoCode)).Address);
 
-            // Testing if the rewrite rule to old API path is working
-            await AssertHttpError(403, async () =>
-            {
-                await viewOnlyClient.SendHttpRequest($"api/v1/stores/{walletId.StoreId}/payment-methods/onchain/{walletId.CryptoCode}/wallet/address", null as object);
-            });
             var address = await client.GetOnChainWalletReceiveAddress(walletId.StoreId, walletId.CryptoCode);
             var address2 = await client.GetOnChainWalletReceiveAddress(walletId.StoreId, walletId.CryptoCode);
             var address3 = await client.GetOnChainWalletReceiveAddress(walletId.StoreId, walletId.CryptoCode, true);
@@ -2557,6 +3484,10 @@ namespace BTCPayServer.Tests
             });
             Assert.Empty(await walletViewerClient.GetOnChainWalletUTXOs(walletId.StoreId, walletId.CryptoCode));
             Assert.Empty(await client.GetOnChainWalletUTXOs(walletId.StoreId, walletId.CryptoCode));
+            var emptyHistogram = await client.GetOnChainWalletHistogram(walletId.StoreId, walletId.CryptoCode);
+            Assert.Equal(0m, emptyHistogram.Balance);
+            Assert.Equal(emptyHistogram.Balance, emptyHistogram.Series.Last());
+            Assert.Equal(emptyHistogram.Series.Count, emptyHistogram.Labels.Count);
             uint256 txhash = null;
             await tester.WaitForEvent<NewOnChainTransactionEvent>(async () =>
             {
@@ -2645,12 +3576,10 @@ namespace BTCPayServer.Tests
             Assert.Contains(tx.Outputs, txout => txout.IsTo(nodeAddress) && txout.Value.ToDecimal(MoneyUnit.BTC) == 0.001m);
             Assert.True((await tester.ExplorerNode.TestMempoolAcceptAsync(tx)).IsAllowed);
 
-            var payjoinDestination = await client.GetOnChainWalletReceiveAddress(walletId.StoreId,
+            var bip21Destination = await client.GetOnChainWalletReceiveAddress(walletId.StoreId,
                 walletId.CryptoCode, true);
-            var payjoinEndpoint = Uri.EscapeDataString("https://example.com/payjoin");
-            var payjoinBip21 =
-                $"bitcoin:{payjoinDestination.Address}?amount=0.0002&{PayjoinClient.BIP21EndpointKey}={payjoinEndpoint}";
-            var payjoinNoBroadcastTx = await noBroadcastClient.CreateOnChainTransactionButDoNotBroadcast(
+            var bip21 = $"bitcoin:{bip21Destination.Address}?amount=0.0002";
+            var bip21NoBroadcastTx = await noBroadcastClient.CreateOnChainTransactionButDoNotBroadcast(
                 walletId.StoreId,
                 walletId.CryptoCode,
                 new CreateOnChainTransactionRequest
@@ -2660,18 +3589,18 @@ namespace BTCPayServer.Tests
                         {
                             new()
                             {
-                                Destination = payjoinBip21
+                                Destination = bip21
                             }
                         },
                     FeeRate = new FeeRate(5m),
                     ProceedWithBroadcast = false
                 },
                 tester.ExplorerClient.Network.NBitcoinNetwork);
-            Assert.Contains(payjoinNoBroadcastTx.Outputs,
-                txout => txout.IsTo(BitcoinAddress.Create(payjoinDestination.Address,
+            Assert.Contains(bip21NoBroadcastTx.Outputs,
+                txout => txout.IsTo(BitcoinAddress.Create(bip21Destination.Address,
                     tester.ExplorerClient.Network.NBitcoinNetwork)) &&
                          txout.Value.ToDecimal(MoneyUnit.BTC) == 0.0002m);
-            Assert.Null(await tester.ExplorerClient.GetTransactionAsync(payjoinNoBroadcastTx.GetHash()));
+            Assert.Null(await tester.ExplorerClient.GetTransactionAsync(bip21NoBroadcastTx.GetHash()));
 
             // no change test
             createTxRequest.NoChange = true;
@@ -2781,8 +3710,10 @@ namespace BTCPayServer.Tests
             Assert.NotNull(await walletViewerClient.GetOnChainWalletTransaction(walletId.StoreId, walletId.CryptoCode, txdata.TransactionHash.ToString()));
             var transaction = await client.GetOnChainWalletTransaction(walletId.StoreId, walletId.CryptoCode, txdata.TransactionHash.ToString());
 
-            // Check skip doesn't crash
-            await client.ShowOnChainWalletTransactions(walletId.StoreId, walletId.CryptoCode, skip: 1);
+            var history = (await client.ShowOnChainWalletTransactions(walletId.StoreId, walletId.CryptoCode)).ToArray();
+            Assert.True(history.Length >= 2);
+            var secondPage = (await client.ShowOnChainWalletTransactions(walletId.StoreId, walletId.CryptoCode, skip: 1)).ToArray();
+            Assert.Equal(history.Skip(1).Select(tx => tx.TransactionHash), secondPage.Select(tx => tx.TransactionHash));
 
             Assert.Equal(transaction.TransactionHash, txdata.TransactionHash);
             Assert.Equal(String.Empty, transaction.Comment);
@@ -2790,6 +3721,21 @@ namespace BTCPayServer.Tests
             Assert.Equal(new Dictionary<string, LabelData>(), transaction.Labels);
 
             // transaction patch tests
+            var unknownTransactionHash = RandomUtils.GetUInt256();
+            await AssertEx.AssertApiError("transaction-not-found", () =>
+                client.PatchOnChainWalletTransaction(walletId.StoreId, walletId.CryptoCode,
+                    unknownTransactionHash.ToString(), new PatchOnChainTransactionRequest()));
+            var forcedTransaction = await client.PatchOnChainWalletTransaction(
+                walletId.StoreId, walletId.CryptoCode, unknownTransactionHash.ToString(),
+                new PatchOnChainTransactionRequest
+                {
+                    Comment = "pending transaction",
+                    Labels = ["pending"]
+                }, true);
+            Assert.Equal(unknownTransactionHash, forcedTransaction.TransactionHash);
+            Assert.Equal("pending transaction", forcedTransaction.Comment);
+            Assert.Contains("pending", forcedTransaction.Labels);
+
             var patchedTransaction = await client.PatchOnChainWalletTransaction(
                 walletId.StoreId, walletId.CryptoCode, txdata.TransactionHash.ToString(),
                 new PatchOnChainTransactionRequest()
@@ -2825,6 +3771,18 @@ namespace BTCPayServer.Tests
                 await client.ShowOnChainWalletTransactions(walletId.StoreId, walletId.CryptoCode), data => data.TransactionHash == txdata.TransactionHash);
             Assert.Contains(
                 await client.ShowOnChainWalletTransactions(walletId.StoreId, walletId.CryptoCode, null, "test label"), data => data.TransactionHash == txdata.TransactionHash);
+            // Both filters must match, and a transaction is listed once
+            Assert.Equal(txdata.TransactionHash, Assert.Single(
+                await client.ShowOnChainWalletTransactions(walletId.StoreId, walletId.CryptoCode,
+                    new[] { TransactionStatus.Unconfirmed }, "test label")).TransactionHash);
+            Assert.Empty(
+                await client.ShowOnChainWalletTransactions(walletId.StoreId, walletId.CryptoCode,
+                    new[] { TransactionStatus.Confirmed }, "test label"));
+            await AssertEx.AssertApiError("transaction-not-found", () =>
+                client.GetOnChainWalletTransaction(walletId.StoreId, walletId.CryptoCode, "invalid"));
+            await AssertEx.AssertApiError("transaction-not-found", () =>
+                client.PatchOnChainWalletTransaction(walletId.StoreId, walletId.CryptoCode, "invalid",
+                    new PatchOnChainTransactionRequest(), true));
 
             // unsigned PSBT creation and broadcast endpoint
             var psbtDestination = await client.GetOnChainWalletReceiveAddress(walletId.StoreId, walletId.CryptoCode, true);
@@ -3063,18 +4021,16 @@ namespace BTCPayServer.Tests
             var users = await client.GetStoreUsers(user.StoreId);
             var storeUser = Assert.Single(users);
             Assert.Equal(user.UserId, storeUser.Id);
-            Assert.Equal(user.UserId, storeUser.AdditionalData["userId"].ToString());
-            Assert.Equal(ownerRole.Id, storeUser.StoreRole);
-            Assert.Equal(ownerRole.Id, storeUser.AdditionalData["role"].ToString());
+            Assert.Equal(ownerRole.Id, storeUser.RoleId);
             Assert.Equal(user.Email, storeUser.Email);
-            Assert.Equal("The Admin", storeUser.Name);
-            Assert.Equal("avatar.jpg", storeUser.ImageUrl);
             var manager = tester.NewAccount();
             await manager.GrantAccessAsync();
             var employee = tester.NewAccount();
             await employee.GrantAccessAsync();
             var guest = tester.NewAccount();
             await guest.GrantAccessAsync();
+            var invited = tester.NewAccount();
+            await invited.GrantAccessAsync();
 
             var managerClient = await manager.CreateClient(Policies.CanModifyStoreSettings);
             var employeeClient = await employee.CreateClient(Policies.CanModifyStoreSettings);
@@ -3083,53 +4039,121 @@ namespace BTCPayServer.Tests
             //test no access to api when unrelated to store at all
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await managerClient.GetStore(user.StoreId));
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await managerClient.GetStoreUsers(user.StoreId));
-            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await managerClient.AddStoreUser(user.StoreId, new StoreUserData()));
+            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await managerClient.AddStoreUser(user.StoreId, new AddStoreUserDataRequest()));
             await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await managerClient.RemoveStoreUser(user.StoreId, user.UserId));
 
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await employeeClient.GetStore(user.StoreId));
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await employeeClient.GetStoreUsers(user.StoreId));
-            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await employeeClient.AddStoreUser(user.StoreId, new StoreUserData()));
+            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await employeeClient.AddStoreUser(user.StoreId, new AddStoreUserDataRequest()));
             await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await employeeClient.RemoveStoreUser(user.StoreId, user.UserId));
 
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await guestClient.GetStore(user.StoreId));
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await guestClient.GetStoreUsers(user.StoreId));
-            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await guestClient.AddStoreUser(user.StoreId, new StoreUserData()));
+            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await guestClient.AddStoreUser(user.StoreId, new AddStoreUserDataRequest()));
             await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await guestClient.RemoveStoreUser(user.StoreId, user.UserId));
 
             // add users to store
-            await client.AddStoreUser(user.StoreId, new StoreUserData { StoreRole = managerRole.Id, Id = manager.UserId });
-            await client.AddStoreUser(user.StoreId, new StoreUserData { StoreRole = employeeRole.Id, Id = employee.UserId });
+            await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest { StoreRole = managerRole.Id, Id = manager.UserId, RequireInvitation = false });
+            await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest { StoreRole = employeeRole.Id, Id = employee.UserId, RequireInvitation = false });
 
             // add with email
-            await client.AddStoreUser(user.StoreId, new StoreUserData { StoreRole = guestRole.Id, Id = guest.Email });
+            await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest { StoreRole = guestRole.Id, Id = guest.Email, RequireInvitation = false });
+
+            // invite and accept with profile permission
+            var invitedClient = await invited.CreateClient(Policies.CanModifyProfile, Policies.CanViewStoreSettings);
+            var invitedClientWithoutProfilePermission = await invited.CreateClient(Policies.CanViewStoreSettings);
+            await AssertPermissionError(Policies.CanViewStoreSettings, async () => await invitedClient.GetStoreUsers(user.StoreId));
+            var invite = await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest { StoreRole = managerRole.Id, Id = invited.UserId });
+            var pending = Assert.Single(await client.GetStoreInvitations(user.StoreId));
+            Assert.Equal(invited.UserId, pending.UserId);
+            Assert.Equal(invited.Email, pending.UserEmail);
+            Assert.Equal(managerRole.Id, pending.RoleId);
+            Assert.False(pending.IsExpired);
+
+            var invitationDetails = await invitedClient.GetStoreInvitation(invite.StoreInvitation.Token);
+            Assert.Equal(user.StoreId, invitationDetails.StoreId);
+            Assert.Equal(invited.UserId, invitationDetails.UserId);
+            Assert.True(invitationDetails.IsForCurrentUser);
+
+            var otherProfileClient = await guest.CreateClient(Policies.CanModifyProfile);
+            await AssertAPIError("store-invitation-not-found", async () => await otherProfileClient.GetStoreInvitation(invite.StoreInvitation.Token));
+            await AssertAPIError("store-invitation-not-found", async () => await otherProfileClient.AcceptStoreInvitation(invite.StoreInvitation.Token));
+            await AssertAPIError("store-invitation-not-found", async () => await otherProfileClient.DeclineStoreInvitation(invite.StoreInvitation.Token));
+
+            var resent = await client.ResendStoreInvitation(user.StoreId, invited.UserId);
+            Assert.NotEqual(invite.StoreInvitation.Token, resent.Token);
+            await AssertAPIError("store-invitation-not-found", async () => await invitedClient.GetStoreInvitation(invite.StoreInvitation.Token));
+            await AssertAPIError("store-invitation-not-found", async () => await invitedClient.DeclineStoreInvitation(invite.StoreInvitation.Token));
+            await invitedClient.DeclineStoreInvitation(resent.Token);
+            Assert.Empty(await client.GetStoreInvitations(user.StoreId));
+
+            invite = await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest { StoreRole = managerRole.Id, Id = invited.UserId });
+            await AssertPermissionError(Policies.CanModifyProfile, async () => await invitedClientWithoutProfilePermission.AcceptStoreInvitation(invite.StoreInvitation.Token));
+            await invitedClient.AcceptStoreInvitation(invite.StoreInvitation.Token);
+            var storeUsersAfterInvitation = await invitedClient.GetStoreUsers(user.StoreId);
+            var invitedStoreUser = storeUsersAfterInvitation.Single(u => u.Id == invited.UserId);
+            Assert.Equal(managerRole.Id, invitedStoreUser.RoleId);
+
+            var cancelled = tester.NewAccount();
+            await cancelled.GrantAccessAsync();
+            await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest { StoreRole = guestRole.Id, Id = cancelled.UserId });
+            await client.CancelStoreInvitation(user.StoreId, cancelled.UserId);
+            Assert.Empty(await client.GetStoreInvitations(user.StoreId));
+
+            // A failed membership insert must not consume the invitation.
+            var conflicting = tester.NewAccount();
+            await conflicting.GrantAccessAsync();
+            var conflictingClient = await conflicting.CreateClient(Policies.CanModifyProfile);
+            var conflictingInvite = await client.AddStoreUser(user.StoreId,
+                new AddStoreUserDataRequest { StoreRole = guestRole.Id, Id = conflicting.UserId });
+            await using (var ctx = tester.PayTester.GetService<ApplicationDbContextFactory>().CreateContext())
+            {
+                ctx.UserStore.Add(new UserStore
+                {
+                    StoreDataId = user.StoreId,
+                    ApplicationUserId = conflicting.UserId,
+                    StoreRoleId = guestRole.Id
+                });
+                await ctx.SaveChangesAsync();
+            }
+            await AssertAPIError("already-store-user", async () =>
+                await conflictingClient.AcceptStoreInvitation(conflictingInvite.StoreInvitation.Token));
+            Assert.Equal(conflicting.UserId, Assert.Single(await client.GetStoreInvitations(user.StoreId)).UserId);
+            await client.CancelStoreInvitation(user.StoreId, conflicting.UserId);
+
+            var unknownEmail = $"{Guid.NewGuid():N}@example.com";
+            await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest { StoreRole = guestRole.Id, Id = unknownEmail });
+            var unknownInvitation = Assert.Single(await client.GetStoreInvitations(user.StoreId));
+            Assert.Equal(unknownEmail, unknownInvitation.UserEmail);
+            await client.CancelStoreInvitation(user.StoreId, unknownInvitation.UserId);
 
             // test unknown user
-            await AssertAPIError("user-not-found", async () => await client.AddStoreUser(user.StoreId, new StoreUserData { StoreRole = managerRole.Id, Id = "unknown" }));
-            await AssertAPIError("user-not-found", async () => await client.UpdateStoreUser(user.StoreId, "unknown", new StoreUserData { StoreRole = ownerRole.Id }));
+            await AssertAPIError("user-not-found", async () => await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest { StoreRole = managerRole.Id, Id = "unknown" }));
+            await AssertAPIError("user-not-found", async () => await client.UpdateStoreUser(user.StoreId, "unknown", new StoreUserDataRequest { StoreRole = ownerRole.Id }));
             await AssertAPIError("user-not-found", async () => await client.RemoveStoreUser(user.StoreId, "unknown"));
 
             //test no access to api for employee
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await employeeClient.GetStore(user.StoreId));
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await employeeClient.GetStoreUsers(user.StoreId));
-            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await employeeClient.AddStoreUser(user.StoreId, new StoreUserData()));
+            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await employeeClient.AddStoreUser(user.StoreId, new AddStoreUserDataRequest()));
             await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await employeeClient.RemoveStoreUser(user.StoreId, user.UserId));
 
             //test no access to api for guest
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await guestClient.GetStore(user.StoreId));
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await guestClient.GetStoreUsers(user.StoreId));
-            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await guestClient.AddStoreUser(user.StoreId, new StoreUserData()));
+            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await guestClient.AddStoreUser(user.StoreId, new AddStoreUserDataRequest()));
             await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await guestClient.RemoveStoreUser(user.StoreId, user.UserId));
 
             //test access to api for manager
             await managerClient.GetStore(user.StoreId);
             await managerClient.GetStoreUsers(user.StoreId);
-            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await managerClient.AddStoreUser(user.StoreId, new StoreUserData()));
+            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await managerClient.AddStoreUser(user.StoreId, new AddStoreUserDataRequest()));
             await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await managerClient.RemoveStoreUser(user.StoreId, user.UserId));
 
             // updates
-            await client.UpdateStoreUser(user.StoreId, employee.UserId, new StoreUserData { StoreRole = managerRole.Id });
+            await client.UpdateStoreUser(user.StoreId, employee.UserId, new StoreUserDataRequest { StoreRole = managerRole.Id });
             await employeeClient.GetStore(user.StoreId);
-            await AssertAPIError("store-user-role-orphaned", async () => await client.UpdateStoreUser(user.StoreId, user.UserId, new StoreUserData { StoreRole = managerRole.Id }));
+            await AssertAPIError("store-user-role-orphaned", async () => await client.UpdateStoreUser(user.StoreId, user.UserId, new StoreUserDataRequest { StoreRole = managerRole.Id }));
 
             // remove
             await client.RemoveStoreUser(user.StoreId, employee.UserId);
@@ -3137,19 +4161,77 @@ namespace BTCPayServer.Tests
             await AssertAPIError("store-user-role-orphaned", async () => await client.RemoveStoreUser(user.StoreId, user.UserId));
 
             // test duplicate add
-            await client.AddStoreUser(user.StoreId, new StoreUserData { StoreRole = ownerRole.Id, Id = employee.UserId });
-            await AssertAPIError("duplicate-store-user-role", async () =>
-                 await client.AddStoreUser(user.StoreId, new StoreUserData { StoreRole = ownerRole.Id, Id = employee.UserId }));
+            await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest { StoreRole = ownerRole.Id, Id = employee.UserId, RequireInvitation = false });
+            await AssertAPIError("already-store-user", async () =>
+                 await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest { StoreRole = ownerRole.Id, Id = employee.UserId, RequireInvitation = false }));
             await employeeClient.RemoveStoreUser(user.StoreId, user.UserId);
 
             //test no access to api when unrelated to store at all
             await user.MakeAdmin(false);
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await client.GetStore(user.StoreId));
             await AssertPermissionError(Policies.CanViewStoreSettings, async () => await client.GetStoreUsers(user.StoreId));
-            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await client.AddStoreUser(user.StoreId, new StoreUserData()));
+            await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await client.AddStoreUser(user.StoreId, new AddStoreUserDataRequest()));
             await AssertPermissionError(Policies.CanModifyStoreSettings, async () => await client.RemoveStoreUser(user.StoreId, user.UserId));
 
             await AssertAPIError("store-user-role-orphaned", async () => await employeeClient.RemoveStoreUser(user.StoreId, employee.UserId));
+        }
+
+        [Fact(Timeout = 60 * 2 * 1000)]
+        [Trait("Integration", "Integration")]
+        public async Task StoreOwnerCanSkipInvitationThroughApiWhenAllowed()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+
+            var owner = tester.NewAccount();
+            await owner.GrantAccessAsync();
+            var invitee = tester.NewAccount();
+            await invitee.GrantAccessAsync();
+            var client = await owner.CreateClient(Policies.CanModifyStoreSettings);
+            var request = new AddStoreUserDataRequest
+            {
+                Id = invitee.UserId,
+                RequireInvitation = false
+            };
+
+            await AssertPermissionError(Policies.CanModifyServerSettings, async () =>
+                await client.AddStoreUser(owner.StoreId, request));
+
+            var settings = tester.PayTester.GetService<SettingsRepository>();
+            await settings.UpdateSetting(new PoliciesSettings { AllowStoreOwnersToSkipInvitation = true });
+            await client.AddStoreUser(owner.StoreId, request);
+
+            Assert.Contains(await client.GetStoreUsers(owner.StoreId), user => user.Id == invitee.UserId);
+        }
+
+        [Fact(Timeout = 60 * 2 * 1000)]
+        [Trait("Integration", "Integration")]
+        public async Task StoreUserCreationRespectsNonAdminApiPolicy()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+
+            var owner = tester.NewAccount();
+            await owner.GrantAccessAsync();
+            var client = await owner.CreateClient(Policies.CanModifyStoreSettings);
+            var settings = tester.PayTester.GetService<SettingsRepository>();
+            await settings.UpdateSetting(new PoliciesSettings
+            {
+                LockSubscription = false,
+                DisableNonAdminCreateUserApi = true
+            });
+
+            var email = $"{Guid.NewGuid():N}@example.com";
+            await AssertPermissionError(Policies.CanCreateUser, async () =>
+                await client.AddStoreUser(owner.StoreId, new AddStoreUserDataRequest { Id = email }));
+
+            await settings.UpdateSetting(new PoliciesSettings
+            {
+                LockSubscription = false,
+                DisableNonAdminCreateUserApi = false
+            });
+            var result = await client.AddStoreUser(owner.StoreId, new AddStoreUserDataRequest { Id = email });
+            Assert.NotNull(result.StoreInvitation);
         }
 
         [Fact(Timeout = 60 * 2 * 1000)]
@@ -3189,6 +4271,58 @@ namespace BTCPayServer.Tests
             Assert.False((await adminClient.GetUserByIdOrEmail(newUser.UserId)).Disabled);
             await newUserClient.GetCurrentUser();
             await newUserBasicClient.GetCurrentUser();
+        }
+
+        [Fact(Timeout = 60 * 2 * 1000)]
+        [Trait("Integration", "Integration")]
+        public async Task PasswordLockoutDoesNotDisableApiKeys()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var account = tester.NewAccount();
+            await account.GrantAccessAsync();
+            var apiKeyClient = await account.CreateClient(Policies.CanViewProfile);
+            var basicClient = new BTCPayServerClient(apiKeyClient.Host, account.RegisterDetails.Email,
+                account.RegisterDetails.Password);
+            var wrongPasswordClient = new BTCPayServerClient(apiKeyClient.Host, account.RegisterDetails.Email,
+                "not-the-password");
+
+            using (var scope = tester.PayTester.ServiceProvider.CreateScope())
+            {
+                var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                for (var i = 0; i < userManager.Options.Lockout.MaxFailedAccessAttempts; i++)
+                    await AssertAPIError("unauthenticated", () => wrongPasswordClient.GetCurrentUser());
+                var user = await userManager.FindByIdAsync(account.UserId);
+                Assert.True(await userManager.IsLockedOutAsync(user!));
+            }
+
+            Assert.Equal(account.UserId, (await apiKeyClient.GetCurrentUser()).Id);
+            await AssertAPIError("unauthenticated", () => basicClient.GetCurrentUser());
+
+            var userService = tester.PayTester.GetService<UserService>();
+            Assert.Contains(await userService.GetUsersWithRoles(), user =>
+                user.User.Id == account.UserId && !user.Disabled);
+            Assert.IsType<UserService.SetDisabledResult.Success>(await userService.SetDisabled(account.UserId, true));
+            await AssertAPIError("unauthenticated", () => apiKeyClient.GetCurrentUser());
+            var storeRepository = tester.PayTester.GetService<StoreRepository>();
+            Assert.True((await storeRepository.FindStore(account.StoreId))!.GetStoreBlob().NoActiveUser);
+            Assert.IsType<UserService.SetDisabledResult.Success>(await userService.SetDisabled(account.UserId, false));
+
+            Assert.Equal(account.UserId, (await apiKeyClient.GetCurrentUser()).Id);
+            await AssertAPIError("unauthenticated", () => basicClient.GetCurrentUser());
+            Assert.False((await storeRepository.FindStore(account.StoreId))!.GetStoreBlob().NoActiveUser);
+
+            Assert.IsType<UserService.SetDisabledResult.Success>(
+                await userService.SetAccessRestriction(account.UserId, "Custom", true));
+            using (var scope = tester.PayTester.ServiceProvider.CreateScope())
+            {
+                var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var user = await userManager.FindByIdAsync(account.UserId);
+                var loginContext = new UserService.CanLoginContext(user);
+                Assert.False(await userService.CanLogin(loginContext));
+                Assert.Contains(loginContext.Failures,
+                    failure => failure.Text.Value == "Your user account is currently restricted.");
+            }
         }
 
         [Fact(Timeout = 60 * 2 * 1000)]
@@ -3395,6 +4529,43 @@ namespace BTCPayServer.Tests
                     PayoutMethodId = "BTC_LightningNetwork",
                     Destination = customerInvoice.BOLT11
                 });
+            Assert.Equal(0.0000001m, payout.PayoutAmount);
+
+            var fractionalAmount = LightMoney.MilliSatoshis(14_729_443);
+            customerInvoice = await tester.CustomerLightningD.CreateInvoice(fractionalAmount,
+                Guid.NewGuid().ToString(), TimeSpan.FromDays(40));
+            var fractionalPayout = await adminClient.CreatePayout(admin.StoreId,
+                new CreatePayoutThroughStoreRequest()
+                {
+                    Approved = true,
+                    PayoutMethodId = "BTC_LightningNetwork",
+                    Destination = customerInvoice.BOLT11
+                });
+            Assert.Equal(0.00014729443m, fractionalPayout.PayoutAmount);
+
+            var recipient = tester.NewAccount();
+            await recipient.GrantAccessAsync(true);
+            recipient.RegisterLightningNode("BTC", LightningTestImplementation.CoreLightning, false);
+            var username = await recipient.CreateLNAddress();
+            var lnurl = LNURL.LNURL.EncodeUri(
+                new Uri(tester.PayTester.ServerUri, $"/.well-known/lnurlp/{username}"), "payRequest", false);
+            var pullPayment = await adminClient.CreatePullPayment(admin.StoreId, new CreatePullPaymentRequest
+            {
+                Amount = 1m,
+                Currency = "USD",
+                PayoutMethods = ["BTC-LN"],
+                AutoApproveClaims = true
+            });
+            var lnurlPayout = await adminClient.CreatePayout(pullPayment.Id,
+                new CreatePayoutRequest()
+                {
+                    Amount = fractionalAmount.ToDecimal(LightMoneyUnit.BTC) * 5000m,
+                    PayoutMethodId = "BTC-LN",
+                    Destination = lnurl.ToString()
+                });
+            Assert.Equal(0.00014729m, lnurlPayout.PayoutAmount);
+            await adminClient.CancelPayout(lnurlPayout.Id);
+
             Assert.Equal(payout.Metadata.ToString(), new JObject().ToString()); //empty
             Assert.Empty(await adminClient.GetStoreLightningAutomatedPayoutProcessors(admin.StoreId, "BTC_LightningNetwork"));
             await adminClient.UpdateStoreLightningAutomatedPayoutProcessors(admin.StoreId, "BTC_LightningNetwork",
@@ -3478,6 +4649,29 @@ namespace BTCPayServer.Tests
             Assert.Contains(allLNPayouts[0].Id, allLNPayouts2.Select(a => a.Id));
         }
 
+        [Fact(Timeout = TestTimeout)]
+        [Trait("Integration", "Integration")]
+        public async Task CannotRemovePayoutProcessorFromAnotherStoreThroughUI()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+
+            var victim = tester.NewAccount();
+            await victim.GrantAccessAsync();
+            var victimClient = await victim.CreateClient(Policies.Unrestricted);
+            await victimClient.UpdateStoreOnChainAutomatedPayoutProcessors(victim.StoreId, "BTC",
+                new OnChainAutomatedPayoutSettings { IntervalSeconds = TimeSpan.FromHours(1) });
+            var configuredProcessor = Assert.Single(await tester.PayTester.GetService<PayoutProcessorService>()
+                .GetProcessors(new PayoutProcessorService.PayoutProcessorQuery(victim.StoreId, Payouts.PayoutMethodId.Parse("BTC"))));
+
+            var attacker = tester.NewAccount();
+            await attacker.GrantAccessAsync();
+            Assert.IsType<NotFoundResult>(await attacker.GetController<UIPayoutProcessorsController>()
+                .Remove(attacker.StoreId, configuredProcessor.Id));
+
+            Assert.Single(await victimClient.GetStoreOnChainAutomatedPayoutProcessors(victim.StoreId, "BTC"));
+        }
+
         [Fact(Timeout = 60 * 2 * 1000)]
         [Trait("Integration", "Integration")]
         public async Task CanUsePayoutProcessorsThroughAPI()
@@ -3530,14 +4724,14 @@ namespace BTCPayServer.Tests
                 PayoutMethodId = "BTC",
                 Destination = (await adminClient.GetOnChainWalletReceiveAddress(admin.StoreId, "BTC", true)).Address,
             });
-            await adminClient.ApprovePayout(admin.StoreId, notapprovedPayoutWithPullPayment.Id,
+            await adminClient.ApprovePayout(notapprovedPayoutWithPullPayment.Id,
                 new ApprovePayoutRequest() { });
 
             var payouts = await adminClient.GetStorePayouts(admin.StoreId);
 
             Assert.Equal(3, payouts.Length);
             Assert.Single(payouts, data => data.State == PayoutState.AwaitingApproval);
-            await adminClient.ApprovePayout(admin.StoreId, notApprovedPayoutWithoutPullPayment.Id,
+            await adminClient.ApprovePayout(notApprovedPayoutWithoutPullPayment.Id,
                 new ApprovePayoutRequest() { });
 
 
@@ -3553,6 +4747,13 @@ namespace BTCPayServer.Tests
             Assert.Empty(await adminClient.GetStoreOnChainAutomatedPayoutProcessors(admin.StoreId, "BTC"));
             Assert.Empty(await adminClient.GetPayoutProcessors(admin.StoreId));
 
+            await AssertValidationError([nameof(OnChainAutomatedPayoutSettings.Threshold)], () =>
+                adminClient.UpdateStoreOnChainAutomatedPayoutProcessors(admin.StoreId, "BTC",
+                    new OnChainAutomatedPayoutSettings
+                    {
+                        IntervalSeconds = TimeSpan.FromSeconds(3600),
+                        Threshold = -1m
+                    }));
             await adminClient.UpdateStoreOnChainAutomatedPayoutProcessors(admin.StoreId, "BTC",
                 new OnChainAutomatedPayoutSettings() { IntervalSeconds = TimeSpan.FromSeconds(3600) });
             Assert.Equal(3600, Assert.Single(await adminClient.GetStoreOnChainAutomatedPayoutProcessors(admin.StoreId, "BTC")).IntervalSeconds.TotalSeconds);
@@ -3570,18 +4771,22 @@ namespace BTCPayServer.Tests
 
             // Send just enough money to cover the smallest of the payouts.
             var fee = (await tester.PayTester.GetService<IFeeProviderFactory>().CreateFeeProvider(tester.DefaultNetwork).GetFeeRateAsync(100)).GetFee(150);
-            await tester.ExplorerNode.SendToAddressAsync(BitcoinAddress.Create((await adminClient.GetOnChainWalletReceiveAddress(admin.StoreId, "BTC", true)).Address,
+            uint256 txid = await tester.ExplorerNode.SendToAddressAsync(BitcoinAddress.Create((await adminClient.GetOnChainWalletReceiveAddress(admin.StoreId, "BTC", true)).Address,
                 tester.ExplorerClient.Network.NBitcoinNetwork), Money.Coins(0.00001m) + fee);
             await tester.ExplorerNode.GenerateAsync(1);
             await TestUtils.EventuallyAsync(async () =>
             {
                 Assert.Single(await adminClient.ShowOnChainWalletTransactions(admin.StoreId, "BTC"));
+                Assert.Contains(await adminClient.GetOnChainWalletUTXOs(admin.StoreId, "BTC"),
+                    utxo => utxo.Outpoint.Hash == txid);
 
                 payouts = await adminClient.GetStorePayouts(admin.StoreId);
                 Assert.Equal(3, payouts.Length);
             });
-            await adminClient.UpdateStoreOnChainAutomatedPayoutProcessors(admin.StoreId, "BTC",
-                new OnChainAutomatedPayoutSettings() { IntervalSeconds = TimeSpan.FromSeconds(600), FeeBlockTarget = 1000 });
+            await tester.WaitForEvent<PayoutEvent>(
+                () => adminClient.UpdateStoreOnChainAutomatedPayoutProcessors(admin.StoreId, "BTC",
+                    new OnChainAutomatedPayoutSettings() { IntervalSeconds = TimeSpan.FromSeconds(600), FeeBlockTarget = 1000 }),
+                e => e.Type == PayoutEvent.PayoutEventType.Updated && e.Payout.Id == notApprovedPayoutWithoutPullPayment.Id);
             Assert.Equal(600, Assert.Single(await adminClient.GetStoreOnChainAutomatedPayoutProcessors(admin.StoreId, "BTC")).IntervalSeconds.TotalSeconds);
 
             await TestUtils.EventuallyAsync(async () =>
@@ -3591,13 +4796,18 @@ namespace BTCPayServer.Tests
                 Assert.Single(payouts, data => data.State == PayoutState.InProgress);
             });
 
-            uint256 txid = null;
             await tester.WaitForEvent<NewOnChainTransactionEvent>(async () =>
             {
                 txid = await tester.ExplorerNode.SendToAddressAsync(BitcoinAddress.Create((await adminClient.GetOnChainWalletReceiveAddress(admin.StoreId, "BTC", true)).Address,
                     tester.ExplorerClient.Network.NBitcoinNetwork), Money.Coins(0.01m) + fee);
             }, correctEvent: ev => ev.NewTransactionEvent.TransactionData.TransactionHash == txid);
-            await tester.PayTester.GetService<PayoutProcessorService>().Restart(new PayoutProcessorService.PayoutProcessorQuery(admin.StoreId, Payouts.PayoutMethodId.Parse("BTC")));
+            await TestUtils.EventuallyAsync(async () =>
+                Assert.Contains(await adminClient.GetOnChainWalletUTXOs(admin.StoreId, "BTC"),
+                    utxo => utxo.Outpoint.Hash == txid));
+            await tester.WaitForEvent<PayoutEvent>(
+                () => tester.PayTester.GetService<PayoutProcessorService>().Restart(
+                    new PayoutProcessorService.PayoutProcessorQuery(admin.StoreId, Payouts.PayoutMethodId.Parse("BTC"))),
+                e => e.Type == PayoutEvent.PayoutEventType.Updated && e.Payout.Id == notapprovedPayoutWithPullPayment.Id);
             await TestUtils.EventuallyAsync(async () =>
             {
                 Assert.Equal(4, (await adminClient.ShowOnChainWalletTransactions(admin.StoreId, "BTC")).Count());
@@ -3651,16 +4861,31 @@ namespace BTCPayServer.Tests
                         break;
                 }
             };
+            var destination = (await adminClient.GetOnChainWalletReceiveAddress(admin.StoreId, "BTC", true)).Address;
+            var destinationScript = BitcoinAddress.Create(destination, tester.ExplorerClient.Network.NBitcoinNetwork).ScriptPubKey;
+            var claimedBeforeBroadcast = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var eventAggregator = tester.PayTester.GetService<EventAggregator>();
+            using var claimSubscription = eventAggregator.SubscribeAny<PayoutEvent>(evt =>
+            {
+                if (evt.Payout.State == PayoutState.InProgress && evt.Payout.DedupId == destination)
+                    claimedBeforeBroadcast.TrySetResult(true);
+            });
+            using var broadcastSubscription = eventAggregator.SubscribeAny<NewOnChainTransactionEvent>(evt =>
+            {
+                if (evt.NewTransactionEvent.TransactionData.Transaction?.Outputs.Any(o => o.ScriptPubKey == destinationScript) is true)
+                    claimedBeforeBroadcast.TrySetResult(false);
+            });
             var payoutThatShouldBeProcessedStraightAway = await adminClient.CreatePayout(admin.StoreId, new CreatePayoutThroughStoreRequest()
             {
                 PullPaymentId = pullPayment.Id,
                 Amount = 0.5m,
                 Approved = true,
                 PayoutMethodId = "BTC",
-                Destination = (await adminClient.GetOnChainWalletReceiveAddress(admin.StoreId, "BTC", true)).Address,
+                Destination = destination,
             });
             await beforeHookTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await afterHookTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(await claimedBeforeBroadcast.Task.WaitAsync(TimeSpan.FromSeconds(5)));
             payouts = await adminClient.GetStorePayouts(admin.StoreId);
             try
             {
@@ -3761,6 +4986,26 @@ namespace BTCPayServer.Tests
             var client = await admin.CreateClient(Policies.Unrestricted);
 
             Assert.Empty(await client.GetOnChainWalletObjects(admin.StoreId, "BTC"));
+            await AssertValidationError([nameof(AddOnChainWalletObjectRequest.Data)], () =>
+                client.AddOrUpdateOnChainWalletObject(admin.StoreId, "BTC",
+                    new AddOnChainWalletObjectRequest(WalletObjectData.Types.Tx,
+                        "0000000000000000000000000000000000000000000000000000000000000005")
+                    {
+                        Data = new JObject
+                        {
+                            ["comment"] = new string('x', WalletRepository.MaxCommentSize + 1)
+                        }
+                    }));
+            await AssertValidationError([nameof(AddOnChainWalletObjectRequest.Data)], () =>
+                client.AddOrUpdateOnChainWalletObject(admin.StoreId, "BTC",
+                    new AddOnChainWalletObjectRequest(WalletObjectData.Types.Tx,
+                        "0000000000000000000000000000000000000000000000000000000000000006")
+                    {
+                        Data = new JObject
+                        {
+                            ["comment"] = new JObject()
+                        }
+                    }));
             var test = new OnChainWalletObjectId("test", "test");
             Assert.NotNull(await client.AddOrUpdateOnChainWalletObject(admin.StoreId, "BTC", new AddOnChainWalletObjectRequest(test.Type, test.Id)));
 

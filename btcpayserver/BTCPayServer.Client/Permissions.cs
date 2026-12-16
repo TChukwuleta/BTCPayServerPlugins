@@ -13,6 +13,8 @@ namespace BTCPayServer.Client
         public const string CanUseInternalLightningNode = "btcpay.server.canuseinternallightningnode";
         public const string CanUseLightningNodeInStore = "btcpay.store.canuselightningnode";
         public const string CanModifyServerSettings = "btcpay.server.canmodifyserversettings";
+        public const string CanViewPlugins = "btcpay.server.canviewplugins";
+        public const string CanManagePlugins = "btcpay.server.canmanageplugins";
         public const string CanModifyStoreSettings = "btcpay.store.canmodifystoresettings";
         public const string CanModifyWebhooks = "btcpay.store.webhooks.canmodifywebhooks";
         public const string CanSendStoreEmail = "btcpay.store.cansendstoreemails";
@@ -21,6 +23,7 @@ namespace BTCPayServer.Client
         public const string CanViewReports = "btcpay.store.canviewreports";
         public const string CanViewInvoices = "btcpay.store.canviewinvoices";
         public const string CanCreateInvoice = "btcpay.store.cancreateinvoice";
+        public const string CanManageInvoiceStatus = "btcpay.store.canmanageinvoicestatus";
         public const string CanModifyInvoices = "btcpay.store.canmodifyinvoices";
         public const string CanViewPaymentRequests = "btcpay.store.canviewpaymentrequests";
         public const string CanModifyPaymentRequests = "btcpay.store.canmodifypaymentrequests";
@@ -40,6 +43,7 @@ namespace BTCPayServer.Client
         public const string CanViewPullPayments = "btcpay.store.canviewpullpayments";
         public const string CanCreateNonApprovedPullPayments = "btcpay.store.cancreatenonapprovedpullpayments";
         public const string Unrestricted = "unrestricted";
+        public const string UnrestrictedUnscoped = "unrestricted:";
     }
 
     public class PermissionSet

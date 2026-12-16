@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Threading.Tasks;
+using BTCPayServer.Abstractions.Services;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Models.PaymentRequestViewModels;
@@ -21,6 +22,7 @@ namespace BTCPayServer.PaymentRequest
         private readonly PaymentMethodHandlerDictionary _handlers;
         private readonly TransactionLinkProviders _transactionLinkProviders;
         private readonly DisplayFormatter _displayFormatter;
+        private readonly RichTextHtmlSanitizer _richTextHtmlSanitizer;
 
         public PaymentRequestService(
             PaymentRequestRepository paymentRequestRepository,
@@ -29,7 +31,8 @@ namespace BTCPayServer.PaymentRequest
             DisplayFormatter displayFormatter,
             CurrencyNameTable currencies,
             PaymentMethodHandlerDictionary handlers,
-            TransactionLinkProviders transactionLinkProviders)
+            TransactionLinkProviders transactionLinkProviders,
+            RichTextHtmlSanitizer richTextHtmlSanitizer)
         {
             _paymentRequestRepository = paymentRequestRepository;
             _btcPayNetworkProvider = btcPayNetworkProvider;
@@ -38,6 +41,7 @@ namespace BTCPayServer.PaymentRequest
             _handlers = handlers;
             _transactionLinkProviders = transactionLinkProviders;
             _displayFormatter = displayFormatter;
+            _richTextHtmlSanitizer = richTextHtmlSanitizer;
         }
 
         public async Task UpdatePaymentRequestStateIfNeeded(string id)
@@ -54,13 +58,16 @@ namespace BTCPayServer.PaymentRequest
             {
                 { Expirable: true, Expiry: { } e }
                     when e <= DateTimeOffset.UtcNow => PaymentRequestStatus.Expired,
-                { Status: PaymentRequestStatus.Expired, Expiry: null } => PaymentRequestStatus.Pending,
+                { Status: PaymentRequestStatus.Expired, Expiry: { } e }
+                    when e <= DateTimeOffset.UtcNow => PaymentRequestStatus.Expired,
+                // No expiry any more, or one moved to the future
+                { Status: PaymentRequestStatus.Expired } => PaymentRequestStatus.Pending,
                 _ => pr.Status
             };
 
             if (newStatus is not (PaymentRequestStatus.Expired or PaymentRequestStatus.Completed))
             {
-                var invoices = await _paymentRequestRepository.GetInvoicesForPaymentRequest(pr.Id);
+                var invoices = await _paymentRequestRepository.GetInvoicesForPaymentRequest(pr);
                 var contributions = _invoiceRepository.GetContributionsByPaymentMethodId(pr.Currency, invoices, true);
 
                 newStatus =
@@ -91,7 +98,7 @@ namespace BTCPayServer.PaymentRequest
         public async Task<ViewPaymentRequestViewModel> AsViewModel(PaymentRequestData pr)
         {
             var blob = pr.GetBlob();
-            var invoices = await _paymentRequestRepository.GetInvoicesForPaymentRequest(pr.Id);
+            var invoices = await _paymentRequestRepository.GetInvoicesForPaymentRequest(pr);
             var paymentStats = _invoiceRepository.GetContributionsByPaymentMethodId(pr.Currency, invoices, true);
             var amountDue = pr.Amount - paymentStats.Total;
             var pendingInvoice = invoices.OrderByDescending(entity => entity.InvoiceTime)
@@ -100,6 +107,7 @@ namespace BTCPayServer.PaymentRequest
             return new ViewPaymentRequestViewModel(pr)
             {
                 Archived = pr.Archived,
+                Description = _richTextHtmlSanitizer.Sanitize(blob.Description ?? ""),
                 AmountFormatted = _displayFormatter.Currency(pr.Amount, pr.Currency, DisplayFormatter.CurrencyFormat.Symbol),
                 AmountCollected = paymentStats.Total,
                 AmountCollectedFormatted = _displayFormatter.Currency(paymentStats.Total, pr.Currency, DisplayFormatter.CurrencyFormat.Symbol),

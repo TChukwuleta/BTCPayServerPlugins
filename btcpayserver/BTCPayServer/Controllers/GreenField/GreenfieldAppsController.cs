@@ -16,6 +16,7 @@ using BTCPayServer.Services;
 using BTCPayServer.Services.Apps;
 using BTCPayServer.Services.Rates;
 using BTCPayServer.Services.Stores;
+using BTCPayServer.Storage.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Cors;
 using Microsoft.AspNetCore.Http;
@@ -34,7 +35,7 @@ namespace BTCPayServer.Controllers.Greenfield
         private readonly UriResolver _uriResolver;
         private readonly StoreRepository _storeRepository;
         private readonly CurrencyNameTable _currencies;
-        private readonly IFileService _fileService;
+        private readonly FileService _fileService;
 
         public Safe Safe { get; }
 
@@ -43,7 +44,7 @@ namespace BTCPayServer.Controllers.Greenfield
             UriResolver uriResolver,
             StoreRepository storeRepository,
             CurrencyNameTable currencies,
-            IFileService fileService,
+            FileService fileService,
             Safe safe
         )
         {
@@ -161,9 +162,10 @@ namespace BTCPayServer.Controllers.Greenfield
         [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
         public async Task<IActionResult> GetAllApps()
         {
+            var storeIds = HttpContext.GetStoresData().Select(s => s.Id).ToHashSet();
             var apps = await _appService.GetAllApps(User.GetId(), includeArchived: true);
 
-            return Ok(apps.Select(ToModel).ToArray());
+            return Ok(apps.Where(a => storeIds.Contains(a.StoreId)).Select(ToModel).ToArray());
         }
 
         [HttpGet("~/api/v1/stores/{storeId}/apps")]
@@ -189,6 +191,7 @@ namespace BTCPayServer.Controllers.Greenfield
         }
 
         [HttpGet("~/api/v1/apps/pos/{appId}")]
+        [Authorize(Policy = Policies.CanViewStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
         public async Task<IActionResult> GetPosApp(string appId)
         {
             var app = await _appService.GetApp(appId, PointOfSaleAppType.AppType, includeArchived: true);
@@ -222,6 +225,7 @@ namespace BTCPayServer.Controllers.Greenfield
         }
 
         [HttpGet("~/api/v1/apps/crowdfund/{appId}")]
+        [Authorize(Policy = Policies.CanViewStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
         public async Task<IActionResult> GetCrowdfundApp(string appId)
         {
             var app = await _appService.GetApp(appId, CrowdfundAppType.AppType, includeArchived: true);
@@ -244,6 +248,12 @@ namespace BTCPayServer.Controllers.Greenfield
         [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
         public async Task<IActionResult> GetAppSales(string appId, [FromQuery] int numberOfDays = 7)
         {
+            if (numberOfDays is < 1 or > 366)
+            {
+                ModelState.AddModelError(nameof(numberOfDays), "Number of days must be between 1 and 366.");
+                return this.CreateValidationError(ModelState);
+            }
+
             var app = await _appService.GetApp(appId, null, includeArchived: true);
             if (app == null) return AppNotFound();
 
@@ -342,9 +352,6 @@ namespace BTCPayServer.Controllers.Greenfield
                 NotificationUrl = request.NotificationUrl?.Trim(),
                 Tagline = request.Tagline?.Trim(),
                 PerksTemplate = request.PerksTemplate is not null ? AppService.SerializeTemplate(AppService.Parse(request.PerksTemplate.Trim())) : null,
-                // If Disqus shortname is not null or empty we assume that Disqus should be enabled
-                DisqusEnabled = !string.IsNullOrEmpty(request.DisqusShortname?.Trim()),
-                DisqusShortname = request.DisqusShortname?.Trim(),
                 // If explicit parameter is not passed for enabling sounds/animations, turn them on if custom sounds/colors are passed
                 SoundsEnabled = request.SoundsEnabled ?? parsedSounds != null,
                 AnimationsEnabled = request.AnimationsEnabled ?? parsedColors != null,
@@ -356,7 +363,6 @@ namespace BTCPayServer.Controllers.Greenfield
                 Sounds = parsedSounds ?? new CrowdfundSettings().Sounds,
                 AnimationColors = parsedColors ?? new CrowdfundSettings().AnimationColors,
                 HtmlMetaTags = request.HtmlMetaTags,
-                HtmlLang  = request.HtmlLang,
                 FormId = request.FormId
             };
         }
@@ -386,7 +392,6 @@ namespace BTCPayServer.Controllers.Greenfield
                 NotificationUrl = request.NotificationUrl,
                 RedirectUrl = request.RedirectUrl,
                 Description = request.Description,
-                HtmlLang = request.HtmlLang,
                 HtmlMetaTags = request.HtmlMetaTags,
                 RedirectAutomatically = request.RedirectAutomatically,
                 FormId = request.FormId
@@ -449,7 +454,6 @@ namespace BTCPayServer.Controllers.Greenfield
                 FormId = settings.FormId,
                 NotificationUrl = settings.NotificationUrl,
                 RedirectUrl = settings.RedirectUrl,
-                HtmlLang = settings.HtmlLang,
                 HtmlMetaTags = settings.HtmlMetaTags,
                 Description = settings.Description,
                 RedirectAutomatically = settings.RedirectAutomatically,
@@ -459,6 +463,12 @@ namespace BTCPayServer.Controllers.Greenfield
 
         private void ValidatePOSAppRequest(PointOfSaleAppRequest request)
         {
+            const int maxLength = PointOfSaleSettings.MaxButtonTextLength;
+            if (request.FixedAmountPayButtonText?.Length > maxLength)
+                ModelState.AddModelError(nameof(request.FixedAmountPayButtonText), $"Button text must be at most {maxLength} characters.");
+            if (request.CustomAmountPayButtonText?.Length > maxLength)
+                ModelState.AddModelError(nameof(request.CustomAmountPayButtonText), $"Button text must be at most {maxLength} characters.");
+
             if (request.Currency != null && _currencies.GetCurrencyData(request.Currency, false) == null)
             {
                 ModelState.AddModelError(nameof(request.Currency), "Invalid currency");
@@ -503,8 +513,6 @@ namespace BTCPayServer.Controllers.Greenfield
                 MainImageUrl = settings.MainImageUrl == null ? null : await _uriResolver.Resolve(Request.GetAbsoluteRootUri(), settings.MainImageUrl),
                 NotificationUrl = settings.NotificationUrl,
                 Tagline = settings.Tagline,
-                DisqusEnabled = settings.DisqusEnabled,
-                DisqusShortname = settings.DisqusShortname,
                 SoundsEnabled = settings.SoundsEnabled,
                 AnimationsEnabled = settings.AnimationsEnabled,
                 ResetEveryAmount = settings.ResetEveryAmount,
@@ -514,7 +522,6 @@ namespace BTCPayServer.Controllers.Greenfield
                 SortPerksByPopularity = settings.SortPerksByPopularity,
                 Sounds = settings.Sounds,
                 AnimationColors = settings.AnimationColors,
-                HtmlLang = settings.HtmlLang,
                 HtmlMetaTags = settings.HtmlMetaTags,
                 FormId = settings.FormId,
                 Perks = perks
@@ -562,6 +569,11 @@ namespace BTCPayServer.Controllers.Greenfield
                 }
             }
 
+            if (request.ResetEvery.HasValue && !Enum.IsDefined(request.ResetEvery.Value))
+            {
+                ModelState.AddModelError(nameof(request.ResetEvery), "Invalid reset period");
+            }
+
             if (request.ResetEvery.HasValue && request.ResetEvery != CrowdfundResetEvery.Never)
             {
                 if (request.StartDate == null)
@@ -571,6 +583,12 @@ namespace BTCPayServer.Controllers.Greenfield
                 if (request.ResetEveryAmount <= 0)
                 {
                     ModelState.AddModelError(nameof(request.ResetEveryAmount), "You must reset the goal at a minimum of 1");
+                }
+                else if (Enum.IsDefined(request.ResetEvery.Value) && request.StartDate is { } startDate &&
+                         !CrowdfundSettings.TryGetNextResetDate(startDate.UtcDateTime,
+                             (Services.Apps.CrowdfundResetEvery)request.ResetEvery.Value, request.ResetEveryAmount ?? 1, out _))
+                {
+                    ModelState.AddModelError(nameof(request.ResetEveryAmount), "The reset interval exceeds the supported date range");
                 }
             }
 
@@ -596,9 +614,10 @@ namespace BTCPayServer.Controllers.Greenfield
             {
                 ModelState.AddModelError(nameof(request.AppName), "App name is missing");
             }
-            else if (request.AppName.Length is < 1 or > 50)
+            else if (request.AppName.Length is < AppData.MinNameLength or > AppData.MaxNameLength)
             {
-                ModelState.AddModelError(nameof(request.AppName), "App name can only be between 1 and 50 characters");
+                ModelState.AddModelError(nameof(request.AppName),
+                    $"App name can only be between {AppData.MinNameLength} and {AppData.MaxNameLength} characters");
             }
         }
     }

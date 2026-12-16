@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using NBitcoin.JsonConverters;
 using Newtonsoft.Json;
@@ -8,8 +9,10 @@ namespace BTCPayServer.Client.Models
 {
     public enum OnExistingBehavior
     {
+        [Obsolete("Use Reset instead. Reset requires the card's LNURLW and authorizes reprogramming.")]
         KeepVersion,
-        UpdateVersion
+        UpdateVersion,
+        Reset
     }
     public class RegisterBoltcardRequest
     {
@@ -20,7 +23,7 @@ namespace BTCPayServer.Client.Models
         public byte[] UID { get; set; }
         [JsonConverter(typeof(StringEnumConverter))]
         public OnExistingBehavior? OnExisting { get; set; }
-        [JsonExtensionData]
+        [JsonExtensionData(ReadData = false)]
         public IDictionary<string, JToken> AdditionalData { get; set; } = new Dictionary<string, JToken>();
     }
     public class RegisterBoltcardResponse

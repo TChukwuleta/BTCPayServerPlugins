@@ -28,6 +28,7 @@ namespace BTCPayServer.Controllers
     {
         [HttpGet]
         [XFrameOptions(XFrameOptionsAttribute.XFrameOptions.Unset)]
+        [Storefront]
         public async Task<IActionResult> ShowLightningNodeInfo(string storeId, string cryptoCode, bool showLocal = false)
         {
             showLocal &= env.CheatMode;

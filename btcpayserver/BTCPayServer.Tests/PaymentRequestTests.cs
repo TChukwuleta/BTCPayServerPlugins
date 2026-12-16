@@ -1,11 +1,14 @@
 using System;
 using System.Linq;
 using System.Threading.Tasks;
+using BTCPayServer.Abstractions.Form;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Controllers;
 using BTCPayServer.Data;
 using BTCPayServer.Events;
+using BTCPayServer.Forms;
+using BTCPayServer.Forms.Models;
 using BTCPayServer.Models.PaymentRequestViewModels;
 using BTCPayServer.Services.PaymentRequests;
 using Microsoft.AspNetCore.Mvc;
@@ -55,6 +58,9 @@ namespace BTCPayServer.Tests
             });
             var newPaymentRequest = await client.CreatePaymentRequest(user.StoreId,
                 new() { Title = "A", Currency = "USD", Amount = 1, ReferenceId = "1234"});
+            await AssertEx.AssertApiError(409, "duplicate-reference-id", () =>
+                client.CreatePaymentRequest(user.StoreId,
+                    new() { Title = "B", Currency = "USD", Amount = 1, ReferenceId = "1234" }));
 
             //list payment request
             var paymentRequests = (await viewOnly.GetPaymentRequests(user.StoreId)).ToArray();
@@ -265,6 +271,33 @@ namespace BTCPayServer.Tests
 
             Assert.Single((await paymentRequestController.GetPaymentRequests(user.StoreId)).AssertType<ViewResult>().Model
                 .AssertType<ListPaymentRequestsViewModel>().Items);
+
+            var formDataService = tester.PayTester.GetService<FormDataService>();
+            var formData = new FormData
+            {
+                StoreId = user.StoreId,
+                Name = "test",
+                Config = new Form
+                {
+                    Fields = [Field.Create("Name", "name", "", true, null)]
+                }.ToString()
+            };
+            await formDataService.AddOrUpdateForm(formData);
+            request.FormId = formData.Id;
+            (await paymentRequestController.EditPaymentRequest(id, request)).AssertType<RedirectToActionResult>();
+
+            paymentRequestController.ModelState.Clear();
+            var formResult = await paymentRequestController.ViewPaymentRequestForm(id, new FormViewModel
+            {
+                AspController = "UIInvoice",
+                AspAction = "Checkout",
+                RouteParameters = new() { { "invoiceId", "attacker-controlled" } }
+            });
+            var formViewModel = Assert.IsType<FormViewModel>(Assert.IsType<ViewResult>(formResult).Model);
+            Assert.Equal("UIPaymentRequest", formViewModel.AspController);
+            Assert.Equal(nameof(UIPaymentRequestController.ViewPaymentRequestForm), formViewModel.AspAction);
+            Assert.Single(formViewModel.RouteParameters);
+            Assert.Equal(id, formViewModel.RouteParameters["payReqId"]);
         }
 
         [Fact]
@@ -370,7 +403,7 @@ namespace BTCPayServer.Tests
             Assert.Equal("Checkout", actionResult.ActionName);
             Assert.Equal("UIInvoice", actionResult.ControllerName);
             Assert.Contains(actionResult.RouteValues,
-                pair => pair.Key == "Id" && pair.Value.ToString() == invoiceId);
+                pair => pair.Key == "invoiceId" && pair.Value.ToString() == invoiceId);
 
             var invoice = user.BitPay.GetInvoice(invoiceId, Facade.Merchant);
             Assert.Equal(1, invoice.Price);
@@ -400,6 +433,19 @@ namespace BTCPayServer.Tests
             }, ev => ev.Data.Status == PaymentRequestStatus.Expired);
 
             (await paymentRequestController.PayPaymentRequest(prId, false)).AssertType<BadRequestObjectResult>();
+
+            // Moving the expiry of an expired payment request to the future makes it pending again
+            request.ExpiryDate = (DateTimeOffset.UtcNow + TimeSpan.FromDays(1.0)).UtcDateTime;
+            paymentRequest = await repo.FindPaymentRequest(prId, null);
+            Assert.Equal(PaymentRequestStatus.Expired, paymentRequest.Status);
+            paymentRequestController.HttpContext.SetPaymentRequestData(paymentRequest);
+            await tester.WaitForEvent<PaymentRequestEvent>(async () =>
+            {
+                (await paymentRequestController.EditPaymentRequest(prId, request)).AssertType<RedirectToActionResult>();
+            }, ev => ev.Data.Id == prId && ev.Data.Status == PaymentRequestStatus.Pending);
+            paymentRequestController.HttpContext.SetPaymentRequestData(null);
+            Assert.Equal(PaymentRequestStatus.Pending, (await repo.FindPaymentRequest(prId, null)).Status);
+            (await paymentRequestController.PayPaymentRequest(prId, false)).AssertType<OkObjectResult>();
         }
 
         [Fact(Timeout = 60 * 2 * 1000)]
@@ -451,7 +497,7 @@ namespace BTCPayServer.Tests
             Assert.Equal("Checkout", actionResult.ActionName);
             Assert.Equal("UIInvoice", actionResult.ControllerName);
             Assert.Contains(actionResult.RouteValues,
-                pair => pair.Key == "Id" && pair.Value.ToString() == invoiceId);
+                pair => pair.Key == "invoiceId" && pair.Value.ToString() == invoiceId);
 
             var invoice = user.BitPay.GetInvoice(invoiceId, Facade.Merchant);
             Assert.Equal("new", invoice.Status);

@@ -12,6 +12,7 @@ namespace BTCPayServer.Plugins.Subscriptions;
 
 public class SubscribersReportProvider(ApplicationDbContextFactory dbContextFactory, DisplayFormatter displayFormatter) : ReportProvider
 {
+    public override string? RequiredPolicy => SubscriptionsPolicies.CanManageSubscribers;
     public override string Name => "Subscribers";
 
     public override async Task Query(QueryContext queryContext, CancellationToken cancellation)
@@ -69,6 +70,7 @@ public class SubscribersReportProvider(ApplicationDbContextFactory dbContextFact
 
 public class SubscriberCreditHistoryReportProvider(ApplicationDbContextFactory dbContextFactory, DisplayFormatter displayFormatter) : ReportProvider
 {
+    public override string? RequiredPolicy => SubscriptionsPolicies.CanManageSubscribers;
     public override string Name => "Credit History";
 
     public override async Task Query(QueryContext queryContext, CancellationToken cancellation)
@@ -105,7 +107,7 @@ public class SubscriberCreditHistoryReportProvider(ApplicationDbContextFactory d
             .Include(h => h.SubscriberCredit).ThenInclude(c => c.Subscriber).ThenInclude(s => s.Customer).ThenInclude(c => c.CustomerIdentities)
             .Where(h => h.SubscriberCredit.Subscriber.Plan.Offering.App.StoreDataId == queryContext.StoreId)
             .Where(h => h.CreatedAt >= queryContext.From && h.CreatedAt <= queryContext.To)
-            .OrderBy(h => h.CreatedAt).ToListAsync(cancellation);
+            .OrderBy(h => h.CreatedAt).ThenBy(h => h.Id).ToListAsync(cancellation);
 
         foreach (var entry in history)
         {

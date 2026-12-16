@@ -63,12 +63,17 @@
                                     },
                                     "currentPassword": {
                                         "type": "string",
-                                        "description": "The current password of the user",
+                                        "description": "The current password of the user. Required when changing the email or the password. Incorrect attempts count toward account lockout.",
                                         "nullable": true
                                     },
                                     "newPassword": {
                                         "type": "string",
                                         "description": "The new password of the user",
+                                        "nullable": true
+                                    },
+                                    "allowGreenfieldBasicAuth": {
+                                        "type": "boolean",
+                                        "description": "Whether to allow Basic authentication for the Greenfield API",
                                         "nullable": true
                                     }
                                 }
@@ -86,6 +91,16 @@
                             "application/json": {
                                 "schema": {
                                     "$ref": "#/components/schemas/ApplicationUserData"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "Unable to validate the request",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/ValidationProblemDetails"
                                 }
                             }
                         }
@@ -528,7 +543,7 @@
                     },
                     "invitationUrl": {
                         "type": "string",
-                        "description": "The pending invitation URL of the user",
+                        "description": "The pending invitation URL of the user. Not provided to non-admin callers creating a user when email confirmation is required.",
                         "nullable": true
                     },
                     "emailConfirmed": {
@@ -565,6 +580,10 @@
                     "disabled": {
                         "type": "boolean",
                         "description": "True if an admin has disabled the user"
+                    },
+                    "allowGreenfieldBasicAuth": {
+                        "type": "boolean",
+                        "description": "Whether Basic authentication is allowed for the Greenfield API"
                     },
                     "roles": {
                         "type": "array",

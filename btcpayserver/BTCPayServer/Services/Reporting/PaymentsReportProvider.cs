@@ -1,5 +1,6 @@
 using System.Threading;
 using System.Threading.Tasks;
+using BTCPayServer.Client;
 using BTCPayServer.Data;
 using BTCPayServer.Payments;
 using BTCPayServer.Payments.Bitcoin;
@@ -27,6 +28,7 @@ public class PaymentsReportProvider : ReportProvider
         InvoiceRepository = invoiceRepository;
     }
     public override string Name => "Payments";
+    public override string RequiredPolicy => Policies.CanViewInvoices;
     private ApplicationDbContextFactory DbContextFactory { get; }
     private DisplayFormatter DisplayFormatter { get; }
     public InvoiceRepository InvoiceRepository { get; }
@@ -134,7 +136,7 @@ public class PaymentsReportProvider : ReportProvider
                 values.Add(invoice.Currency);
                 if (invoice.TryGetRate(payment.Currency, out var rate))
                 {
-                    values.Add(DisplayFormatter.ToFormattedAmount(rate * payment.Value, invoice.Currency)); // Currency amount
+                    values.Add(DisplayFormatter.ToFormattedAmount(payment.InvoicePaidAmount.Gross, invoice.Currency)); // Currency amount
                     values.Add(DisplayFormatter.ToFormattedAmount(rate, invoice.Currency));
                 }
                 else

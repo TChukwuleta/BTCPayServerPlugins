@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Rating;
@@ -16,6 +17,9 @@ namespace BTCPayServer.Services.Reporting;
 
 public class InvoicesReportProvider : ReportProvider
 {
+    public const int MaxMetadataFields = 500; // Every row is padded to the column count, so unbounded keys make the report quadratic
+    public const int MaxMetadataFieldNameLength = 256;
+
     public DisplayFormatter DisplayFormatter { get; }
 
     class MetadataFields
@@ -35,14 +39,17 @@ public class InvoicesReportProvider : ReportProvider
         public void TryAdd(string fieldName, object? value, string? columnType = null)
         {
             var type = columnType ?? GetColumnType(value);
-            if (type is null || _baseFields.Contains(fieldName))
+            if (type is null || fieldName.Length > MaxMetadataFieldNameLength || _baseFields.Contains(fieldName))
                 return;
-            var field = new StoreReportResponse.Field(fieldName, type);
-            if (_dict.TryAdd(fieldName, field))
+            if (!_dict.TryGetValue(fieldName, out var field))
             {
+                if (Fields.Count >= MaxMetadataFields)
+                    return;
+                field = new StoreReportResponse.Field(fieldName, type);
+                _dict.Add(fieldName, field);
                 Fields.Add(field);
             }
-            else if (_dict[fieldName].Type != type)
+            else if (field.Type != type)
                 return;
 
             Values.TryAdd(fieldName, value);
@@ -78,6 +85,7 @@ public class InvoicesReportProvider : ReportProvider
 
 
     public override string Name { get; } = "Invoices";
+    public override string RequiredPolicy => Policies.CanViewInvoices;
 
     public override async Task Query(QueryContext queryContext, CancellationToken cancellation)
     {
@@ -86,6 +94,7 @@ public class InvoicesReportProvider : ReportProvider
             EndDate = queryContext.To,
             StartDate = queryContext.From,
             StoreId = new[] { queryContext.StoreId },
+            OrderByDesc = false,
         }, cancellation);
 
         queryContext.ViewDefinition = new ViewDefinition()
@@ -100,6 +109,7 @@ public class InvoicesReportProvider : ReportProvider
                 new("InvoiceFullStatus", "text"),
                 new("InvoiceStatus", "text"),
                 new("InvoiceExceptionStatus", "text"),
+                new("InvoiceComment", "text"),
 
                 new("PaymentReceivedDate", "datetime"),
                 new("PaymentId", "text"),
@@ -181,6 +191,7 @@ public class InvoicesReportProvider : ReportProvider
         data.Add(invoiceEntity?.GetInvoiceState().ToString());
         data.Add(invoiceEntity?.Status.ToString());
         data.Add(invoiceEntity?.ExceptionStatus is null or InvoiceExceptionStatus.None ? "" : invoiceEntity.ExceptionStatus.ToString());
+        data.Add(invoiceEntity?.Metadata.Comment ?? "");
 
 
         data.Add(payment?.ReceivedTime);
@@ -276,12 +287,15 @@ public class InvoicesReportProvider : ReportProvider
                 {
                     if (fieldName is "id" or "image" or "title" or "inventory")
                         break;
+                    // Check before concatenating: the item id would otherwise be copied for every property.
+                    if ((long)itemId2.Length + 1 + fieldName.Length > MaxMetadataFieldNameLength)
+                        break;
                     try
                     {
                         if (fieldName == "price")
                             v = context.DisplayFormatter.ToFormattedAmount(Convert.ToDecimal(v, CultureInfo.InvariantCulture), context.Invoice.Currency);
                     }
-                    catch (InvalidCastException) { }
+                    catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException) { }
                     fieldName = $"{itemId2}-{fieldName}";
                 }
                 result.TryAdd(fieldName, v);

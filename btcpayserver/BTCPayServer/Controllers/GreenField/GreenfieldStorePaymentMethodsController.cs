@@ -5,6 +5,7 @@ using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Events;
 using BTCPayServer.Services.Invoices;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Cors;
@@ -14,6 +15,7 @@ using BTCPayServer.Abstractions.Extensions;
 using StoreData = BTCPayServer.Data.StoreData;
 using BTCPayServer.ModelBinders;
 using BTCPayServer.Payments;
+using BTCPayServer.Payments.Bitcoin;
 using BTCPayServer.Services.Stores;
 using System;
 
@@ -25,6 +27,7 @@ namespace BTCPayServer.Controllers.Greenfield
     public class GreenfieldStorePaymentMethodsController(
         PaymentMethodHandlerDictionary handlers,
         StoreRepository storeRepository,
+        EventAggregator eventAggregator,
         IAuthorizationService authorizationService)
         : ControllerBase
     {
@@ -44,6 +47,7 @@ namespace BTCPayServer.Controllers.Greenfield
                 var m = methods.FirstOrDefault(m => m.PaymentMethodId == paymentMethodId.ToString());
                 return m is { } ? Ok(m) : PaymentMethodNotFound();
             }
+
             return result;
         }
 
@@ -54,11 +58,12 @@ namespace BTCPayServer.Controllers.Greenfield
             [ModelBinder(typeof(PaymentMethodIdModelBinder))]
             PaymentMethodId paymentMethodId)
         {
-            AssertHasHandler(paymentMethodId);
+            var handler = AssertHasHandler(paymentMethodId);
             if (Store.GetPaymentMethodConfig(paymentMethodId) is null)
                 return Ok();
             Store.SetPaymentMethodConfig(paymentMethodId, null);
             await storeRepository.UpdateStore(Store);
+            PublishWalletChanged(handler);
             return Ok();
         }
 
@@ -76,12 +81,14 @@ namespace BTCPayServer.Controllers.Greenfield
                 ModelState.AddModelError(nameof(request), "Missing body");
                 return this.CreateValidationError(ModelState);
             }
+
             var handler = AssertHasHandler(paymentMethodId);
             if (request?.Config is { } config)
             {
                 try
                 {
-                    var ctx = new PaymentMethodConfigValidationContext(authorizationService, ModelState, config, User, Store.GetPaymentMethodConfig(paymentMethodId));
+                    var ctx = new PaymentMethodConfigValidationContext(authorizationService, ModelState, config, User,
+                        Store.GetPaymentMethodConfig(paymentMethodId), Store);
                     await handler.ValidatePaymentMethodConfig(ctx);
                     config = ctx.Config;
                     if (ctx.MissingPermission is not null)
@@ -96,16 +103,27 @@ namespace BTCPayServer.Controllers.Greenfield
                     ModelState.AddModelError(nameof(config), $"Invalid configuration ({ex.Message})");
                     return this.CreateValidationError(ModelState);
                 }
+
                 Store.SetPaymentMethodConfig(paymentMethodId, config);
             }
+
             if (request?.Enabled is { } enabled)
             {
                 var storeBlob = Store.GetStoreBlob();
                 storeBlob.SetExcluded(paymentMethodId, !enabled);
                 Store.SetStoreBlob(storeBlob);
             }
+
             await storeRepository.UpdateStore(Store);
+            if (request?.Config is not null)
+                PublishWalletChanged(handler);
             return await GetStorePaymentMethod(storeId, paymentMethodId, request?.Config is not null);
+        }
+
+        private void PublishWalletChanged(IPaymentMethodHandler handler)
+        {
+            if (handler is BitcoinLikePaymentHandler { Network: var network })
+                eventAggregator.Publish(new WalletChangedEvent { WalletId = new WalletId(Store.Id, network.CryptoCode) });
         }
 
         private IPaymentMethodHandler AssertHasHandler(PaymentMethodId paymentMethodId)
@@ -136,13 +154,12 @@ namespace BTCPayServer.Controllers.Greenfield
             }
 
             return Ok(Store.GetPaymentMethodConfigs(handlers, onlyEnabled is true)
-                .Select(
-                    method => new GenericPaymentMethodData()
-                    {
-                        PaymentMethodId = method.Key.ToString(),
-                        Enabled = !excludedPaymentMethods.Match(method.Key),
-                        Config = includeConfig is true ? JToken.FromObject(method.Value, handlers[method.Key].Serializer.ForAPI()) : null
-                    }).ToArray());
+                .Select(method => new GenericPaymentMethodData()
+                {
+                    PaymentMethodId = method.Key.ToString(),
+                    Enabled = !excludedPaymentMethods.Match(method.Key),
+                    Config = includeConfig is true ? JToken.FromObject(method.Value, handlers[method.Key].Serializer.ForAPI()) : null
+                }).ToArray());
         }
     }
 }

@@ -51,6 +51,9 @@ public class StoreEmailRuleProcessorSender(
     EmailSenderFactory emailSenderFactory)
     : EventHostedServiceBase(eventAggregator, logger)
 {
+    internal const int MaxRecipients = 100;
+    internal const int MaxRecipientsLength = MaxRecipients * 160;
+
     protected override void SubscribeToEvents()
     {
         Subscribe<TriggerEvent>();
@@ -67,6 +70,7 @@ public class StoreEmailRuleProcessorSender(
             if (actionableRules.Length > 0)
             {
                 var sender = await emailSenderFactory.GetEmailSender(triggEvent.StoreId);
+                var model = new TextTemplate.TemplateModel(triggEvent.Model);
                 foreach (var actionableRule in actionableRules)
                 {
                     var matchedContext = new EmailRuleMatchContext(triggEvent, actionableRule);
@@ -79,15 +83,20 @@ public class StoreEmailRuleProcessorSender(
                         return HtmlEncoder.Default.Encode(v.Value);
                     };
                     var subject = new TextTemplate(actionableRule.Subject ?? "");
-                    AddToMatchedContext(triggEvent.Model, matchedContext.To, actionableRule.To);
-                    AddToMatchedContext(triggEvent.Model, matchedContext.CC, actionableRule.CC);
-                    AddToMatchedContext(triggEvent.Model, matchedContext.BCC, actionableRule.BCC);
+                    AddToMatchedContext(model, matchedContext.To, actionableRule.To);
+                    AddToMatchedContext(model, matchedContext.CC, actionableRule.CC);
+                    AddToMatchedContext(model, matchedContext.BCC, actionableRule.BCC);
 
                     if (triggEvent.Owner is not null)
                         await triggEvent.Owner.BeforeSending(matchedContext);
                     if (matchedContext.To.Count == 0)
                         continue;
-                    sender.SendEmail(matchedContext.To.ToArray(), matchedContext.CC.ToArray(), matchedContext.BCC.ToArray(), subject.Render(triggEvent.Model), body.Render(triggEvent.Model));
+                    if (!IsWithinRecipientLimit(matchedContext.To, matchedContext.CC, matchedContext.BCC))
+                    {
+                        // This only happens when a plural placeholder expands to a pathological number of recipients.
+                        continue;
+                    }
+                    sender.SendEmail(matchedContext.To.ToArray(), matchedContext.CC.ToArray(), matchedContext.BCC.ToArray(), subject.Render(model), body.Render(model));
                 }
             }
         }
@@ -101,31 +110,90 @@ public class StoreEmailRuleProcessorSender(
             transformer.Transform(context);
     }
 
-    private void AddToMatchedContext(JObject model, List<MailboxAddress> mailboxAddresses, string[] rulesAddresses)
+    private void AddToMatchedContext(TextTemplate.TemplateModel model, List<MailboxAddress> mailboxAddresses, string[] rulesAddresses)
     {
-        mailboxAddresses.AddRange(
-            rulesAddresses
-                .SelectMany(o =>
-                {
-                    var emails = new TextTemplate(o).Render(model);
-                    MailAddressCollection mailCollection = new();
-                    try
-                    {
-                        mailCollection.Add(emails);
-                    }
-                    catch (FormatException)
-                    {
-                        return Array.Empty<MailboxAddress>();
-                    }
+        mailboxAddresses.AddRange(ParseEmailAddresses(model, rulesAddresses));
+    }
 
-                    return mailCollection.Select(a =>
-                        {
-                            MailboxAddressValidator.TryParse(a.ToString(), out var oo);
-                            return oo;
-                        })
-                        .Where(a => a != null)
-                        .ToArray();
-                })
-                .Where(o => o != null)!);
+    internal static MailboxAddress[] ParseEmailAddresses(JObject model, string recipient)
+        => ParseEmailAddresses(model, [recipient]);
+
+    internal static MailboxAddress[] ParseEmailAddresses(JObject model, string[] recipients)
+        => ParseEmailAddresses(new TextTemplate.TemplateModel(model), recipients);
+
+    internal static MailboxAddress[] ParseEmailAddresses(TextTemplate.TemplateModel model, string[] recipients)
+    {
+        // Apply the same total-field limit as the editor, before parsing any addresses.
+        if (recipients.Sum(r => (long)r.Length) + Math.Max(0, recipients.Length - 1) > MaxRecipientsLength)
+            return Array.Empty<MailboxAddress>();
+
+        var rendered = new List<(string Emails, bool ExpectsSingleRecipient)>();
+        var renderedLength = 0;
+        foreach (var recipient in recipients)
+        {
+            var expectsSingleRecipient = false;
+            var template = new TextTemplate(recipient)
+            {
+                // Bound Unicode normalization work in MailAddressCollection before parsing.
+                MaxTemplateLength = MaxRecipientsLength,
+                MaxOutputLength = MaxRecipientsLength,
+                Encode = value =>
+                {
+                    expectsSingleRecipient |= !IsPluralPlaceholder(value.Path);
+                    return value.Value;
+                }
+            };
+            if (!template.TryRender(model, out var emails))
+                return Array.Empty<MailboxAddress>();
+            if (string.IsNullOrWhiteSpace(emails))
+                continue;
+            renderedLength += emails.Length + (rendered.Count == 0 ? 0 : 1);
+            if (renderedLength > MaxRecipientsLength)
+                return Array.Empty<MailboxAddress>();
+            rendered.Add((emails, expectsSingleRecipient));
+        }
+
+        return rendered.SelectMany(r => ParseEmailAddresses(r.Emails, r.ExpectsSingleRecipient)).ToArray();
+    }
+
+    private static MailboxAddress[] ParseEmailAddresses(string emails, bool expectsSingleRecipient)
+    {
+        MailAddressCollection mailCollection = new();
+        try
+        {
+            mailCollection.Add(emails);
+        }
+        catch (FormatException)
+        {
+            return Array.Empty<MailboxAddress>();
+        }
+        if (expectsSingleRecipient && mailCollection.Count != 1)
+            return Array.Empty<MailboxAddress>();
+
+        return mailCollection
+            .Select(a =>
+            {
+                MailboxAddressValidator.TryParse(a.ToString(), out var oo);
+                return oo;
+            })
+            .OfType<MailboxAddress>()
+            .ToArray();
+    }
+
+    internal static bool IsWithinRecipientLimit(
+        IReadOnlyCollection<MailboxAddress> to,
+        IReadOnlyCollection<MailboxAddress> cc,
+        IReadOnlyCollection<MailboxAddress> bcc)
+    {
+        return to.Count + cc.Count + bcc.Count <= MaxRecipients;
+    }
+
+    private static bool IsPluralPlaceholder(string path)
+    {
+        // In bracket notation (Metadata['emails']), the name ends before the closing "']".
+        var name = path.EndsWith("']", StringComparison.Ordinal) ? path[..^2] : path[(path.LastIndexOf('.') + 1)..];
+        // A trailing "s" denotes a multi-address placeholder, except for singular names such as "Address".
+        return name.EndsWith("s", StringComparison.OrdinalIgnoreCase) &&
+               !name.EndsWith("ss", StringComparison.OrdinalIgnoreCase);
     }
 }

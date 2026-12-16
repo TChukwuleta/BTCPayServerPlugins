@@ -8,12 +8,12 @@
     Layout = "_Layout";
     ViewData.SetLayoutModel(new($"{nameof(PointOfSalePlugin)}-{Model.Id}",StringLocalizer["Update Point of Sale"]));
 	Csp.UnsafeEval();
-    var checkoutFormOptions = await FormDataService.GetSelect(Model.StoreId, Model.FormId);
+    var checkoutFormOptions = await FormDataService.GetSelect(Context.GetStoreData().Id, Model.FormId);
     var baseUrl = this.Context.Request.GetRequestBaseUrl().ToString();
 }
 
 @section PageHeadContent {
-    <link href="~/vendor/highlightjs/default.min.css" rel="stylesheet" asp-append-version="true">
+    <link href="~/vendor/highlightjs/default.min.css" rel="stylesheet" asp-append-version="true" />
     <link href="~/vendor/summernote/summernote-bs5.css" rel="stylesheet" asp-append-version="true" />
     <link href="~/vendor/vue-qrcode-reader/vue-qrcode-reader.css" rel="stylesheet" asp-append-version="true" />
 }
@@ -26,7 +26,7 @@
 
 <form method="post">
     <div class="sticky-header">
-        <h2>@ViewData["Title"]</h2>
+        <vc:title-header />
         <div>
             <button id="page-primary" type="submit" class="btn btn-primary order-sm-1" text-translate="true" permissioned="@Policies.CanModifyStoreSettings">Save</button>
             <a class="btn btn-secondary" asp-action="ListInvoices" asp-controller="UIInvoice" asp-route-storeId="@Model.StoreId" asp-route-searchterm="@Model.SearchTerm" text-translate="true">Invoices</a>
@@ -95,7 +95,7 @@
         <div class="col-xxl-constrain">
             <div class="form-group mb-0">
                 <label asp-for="Description" class="form-label"></label>
-                <textarea asp-for="Description" rows="10" cols="40" class="form-control richtext"></textarea>
+                <textarea asp-for="Description" rich-text rows="10" cols="40" class="form-control"></textarea>
                 <span asp-validation-for="Description" class="text-danger"></span>
             </div>
         </div>
@@ -239,11 +239,6 @@
                         <div id="additional-htmlheader" class="accordion-collapse collapse" aria-labelledby="additional-htmlheader-header">
                             <div class="accordion-body">
                                 <div class="form-group">
-                                    <label asp-for="HtmlLang" class="form-label"></label>
-                                    <input asp-for="HtmlLang" class="form-control"/>
-                                    <span asp-validation-for="HtmlLang" class="text-danger"></span>
-                                </div>
-                                <div class="form-group">
                                     <label asp-for="HtmlMetaTags" class="form-label"></label>
                                     <textarea asp-for="HtmlMetaTags" rows="5" cols="40" class="form-control"
                                               placeholder='<meta name="description" content="Your description">
@@ -337,7 +332,7 @@ Please insert valid HTML here. Only meta tags accepted.'>
                                 <pre class="p-3">@Model.ExampleCallback</pre>
                                 <p html-translate="true"><strong>Never</strong> trust anything but <code>id</code>, <strong>ignore</strong> the other fields completely, an attacker can spoof those, they are present only for backward compatibility reason:</p>
                                 <ul>
-                                    <li html-translate="true">Send a <code>GET</code> request to <code>https://btcpay.example.com/invoices/{invoiceId}</code> with <code>Content-Type: application/json; Authorization: Basic YourLegacyAPIkey"</code>, Legacy API key can be created with Access Tokens in Store settings</li>
+                                    <li html-translate="true">Send a <code>GET</code> request to <code>https://btcpay.example.com/api/v1/invoices/{invoiceId}</code> with <code>Authorization: token YOUR_API_KEY</code>. Create the API key in Account settings and grant it the View invoices permission for this store.</li>
                                     <li html-translate="true">Verify that the <code>orderId</code> is from your backend, that the <code>price</code> is correct and that <code>status</code> is <code>settled</code></li>
                                     <li text-translate="true">You can then ship your order</li>
                                 </ul>

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using System.Linq;
 using BTCPayServer.Client.Models;
+using BTCPayServer.Components.LabelSelector;
 using BTCPayServer.Data;
 using BTCPayServer.Plugins.Wallets.Views.ViewModels;
 using BTCPayServer.Services;
@@ -19,11 +20,20 @@ namespace BTCPayServer.Models.PaymentRequestViewModels
         public List<ViewPaymentRequestViewModel> Items { get; set; }
         public override int CurrentPageCount => Items.Count;
 
-        public SearchString Search { get; set; }
-        public string SearchText { get; set; }
         public string WalletId { get; set; }
-        public string LabelFilter { get; set; }
-        public List<TransactionTagModel> Labels { get; set; } = new();
+        public List<LabelSelectorItemViewModel> Labels { get; set; } = new();
+
+        protected override void AddUIFilters(SearchString search)
+        {
+            base.AddUIFilters(search);
+            LabelSelector.AddUIFilters(search);
+        }
+
+        protected override void RunFilterCommand(SearchString search)
+        {
+            base.RunFilterCommand(search);
+            LabelSelector.RunFilterCommand(search, FilterCommand);
+        }
     }
 
     public class UpdatePaymentRequestViewModel
@@ -106,8 +116,6 @@ namespace BTCPayServer.Models.PaymentRequestViewModels
             Currency = data.Currency;
             Description = blob.Description;
             ExpiryDate = data.Expiry?.UtcDateTime;
-            Email = blob.Email;
-            ReferenceId = data.ReferenceId;
             AllowCustomPaymentAmounts = blob.AllowCustomPaymentAmounts;
             Created = data.Created;
             switch (data.Status)
@@ -130,9 +138,9 @@ namespace BTCPayServer.Models.PaymentRequestViewModels
             }
         }
         public StoreBrandingViewModel StoreBranding { get; set; }
+        // Only populated by the authenticated merchant listing, never the public page or hub.
         public string ReferenceId { get; set; }
         public bool AllowCustomPaymentAmounts { get; set; }
-        public string Email { get; set; }
         public string Status { get; set; }
         public bool IsPending { get; set; }
         public decimal AmountCollected { get; set; }

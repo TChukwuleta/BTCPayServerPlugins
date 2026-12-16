@@ -4,9 +4,10 @@
 @{
     Csp.UnsafeEval();
     var storeId = Context.GetCurrentStoreId();
-    var formId = Context.GetRouteValue("id");
+    var formId = Context.GetRouteValue("formId");
     var isNew = formId is null;
     ViewData.SetLayoutModel(new LayoutModel(nameof(StoreNavPages.Forms), isNew ? StringLocalizer["Create Form"] : StringLocalizer["Edit Form"]).SetCategory(WellKnownCategories.Store));
+    ViewData.SetBreadcrumbs([new(StringLocalizer["Forms"], Action: nameof(BTCPayServer.Forms.UIFormsController.FormsList), Controller: nameof(BTCPayServer.Forms.UIFormsController), RouteValues: new { storeId })]);
     Layout = "_Layout";
 }
 
@@ -192,26 +193,16 @@
     <script src="~/vendor/vue-sanitize-directive/vue-sanitize-directive.umd.min.js" asp-append-version="true"></script>
     <script src="~/vendor/vue-sortable/sortable.min.js" asp-append-version="true"></script>
     <script src="~/vendor/vue-sortable/vue-sortable.js" asp-append-version="true"></script>
+    <script>
+        var initialConfig = @Safe.Json(Model.FormConfig);
+    </script>
     <script src="~/js/form-editor.js" asp-append-version="true"></script>
     <partial name="_ValidationScriptsPartial" />
 }
 
-<form method="post" asp-action="Modify" asp-route-id="@formId" asp-route-storeId="@storeId">
+<form method="post" asp-action="Modify" asp-route-formId="@formId" asp-route-storeId="@(isNew ? storeId : null)">
     <div class="sticky-header">
-        <nav aria-label="breadcrumb">
-            <ol class="breadcrumb">
-                <li class="breadcrumb-item">
-                    <a asp-controller="UIForms" asp-action="FormsList" asp-route-storeId="@storeId" text-translate="true">Forms</a>
-                </li>
-                <li class="breadcrumb-item active" aria-current="page">@ViewData["Title"]</li>
-            </ol>
-            <h2>
-                @ViewData["Title"]
-                <a href="https://docs.btcpayserver.org/Forms" target="_blank" rel="noreferrer noopener" title="@StringLocalizer["More information..."]">
-                    <vc:icon symbol="info" />
-                </a>
-            </h2>
-        </nav>
+        <vc:title-header documentation-url="https://docs.btcpayserver.org/Forms" />
         <div>
             <button id="page-primary" type="submit" class="btn btn-primary order-sm-1" text-translate="true">Save</button>
             @if (!isNew)
@@ -287,8 +278,8 @@
             </div>
             <div class="tab-pane fade" id="CodeTabPane" role="tabpanel" aria-labelledby="CodeTabButton" tabindex="0">
                 <label asp-for="FormConfig" class="form-label" data-required text-translate="true">Form JSON</label>
-                <textarea asp-for="FormConfig" class="form-control font-monospace" style="font-size:.85rem" rows="21" cols="21" v-model="configJSON" v-on:change="updateFromJSON"></textarea>
-                <span asp-validation-for="FormConfig" class="text-danger"></span>
+                <textarea id="FormConfig" name="FormConfig" class="form-control font-monospace" style="font-size:.85rem" rows="21" cols="21" v-model="configJSON" v-on:change="updateFromJSON"></textarea>
+                <span asp-validation-for="FormConfig" class="text-danger" v-pre></span>
             </div>
         </div>
     </div>
