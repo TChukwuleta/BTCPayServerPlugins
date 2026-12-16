@@ -9,6 +9,7 @@ using BTCPayServer.Plugins.GlobalSearch;
 using BTCPayServer.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Newtonsoft.Json.Linq;
 
 namespace BTCPayServer.Plugins.Emails;
 
@@ -25,6 +26,7 @@ public class EmailsPlugin : BaseBTCPayServerPlugin
         services.AddSingleton<IHostedService, StoreEmailRuleProcessorSender>();
         services.AddTransient<EmailTriggerViewModels>();
         services.AddSingleton<IHostedService, UserEventHostedService>();
+        services.AddSingleton<IHostedService, StoreInvitationEventHostedService>();
         services.AddMigration<ApplicationDbContext, Migrations.DefaultServerEmailRulesMigration>();
         services.AddMigration("20251223_emailsettingsmigration", """
                                   INSERT INTO "Settings" ("Id", "Value")
@@ -51,6 +53,10 @@ public class EmailsPlugin : BaseBTCPayServerPlugin
         ConfigureEmailSearch(services);
 
         RegisterServerEmailTriggers(services);
+        foreach (var storeTrigger in StoreMailTriggers.GetViewModels())
+        {
+            services.AddSingleton(storeTrigger);
+        }
     }
 
     private static void ConfigureEmailSearch(IServiceCollection services)
@@ -63,7 +69,7 @@ public class EmailsPlugin : BaseBTCPayServerPlugin
             Controller = "UIStoreEmailRules",
             Values = ctx => new { area = Area, storeId = ctx.Store!.Id },
             Category = "Store",
-            Keywords = ["Email", "Rules"]
+            Aliases = ["Email", "Rules"]
         });
         services.AddStaticSearch(new ActionResultItemViewModel()
         {
@@ -73,7 +79,7 @@ public class EmailsPlugin : BaseBTCPayServerPlugin
             Controller = "UIServerEmailRules",
             Values = ctx => new { area = Area },
             Category = "Server",
-            Keywords = ["Email", "Rules"]
+            Aliases = ["Email", "Rules"]
         });
         services.AddStaticSearch(new ActionResultItemViewModel()
         {
@@ -83,7 +89,7 @@ public class EmailsPlugin : BaseBTCPayServerPlugin
             Controller = "UIStoresEmail",
             Values = ctx => new { area = Area, storeId = ctx.Store!.Id },
             Category = "Store",
-            Keywords = ["Email", "Settings"]
+            Aliases = ["Email", "Settings"]
         });
         services.AddStaticSearch(new ActionResultItemViewModel()
         {
@@ -93,7 +99,7 @@ public class EmailsPlugin : BaseBTCPayServerPlugin
             Controller = "UIServerEmail",
             Values = ctx => new { area = Area },
             Category = "Server",
-            Keywords = ["Email", "Settings"]
+            Aliases = ["Email", "Settings"]
         });
     }
 
@@ -103,8 +109,11 @@ public class EmailsPlugin : BaseBTCPayServerPlugin
 
     public static string CallToAction(string actionName, string actionLink)
     {
-        var button = $"{BUTTON_HTML}".Replace("{button_description}", actionName, System.StringComparison.InvariantCulture);
-        return button.Replace("{button_link}", actionLink, System.StringComparison.InvariantCulture);
+        return new TextTemplate(BUTTON_HTML).Render(new JObject
+        {
+            ["button_description"] = actionName,
+            ["button_link"] = actionLink
+        });
     }
 
     public static string CreateEmailBody(string body) => $"<html><body style='{BODY_STYLE}'>{HEADER_HTML}{body}</body></html>";

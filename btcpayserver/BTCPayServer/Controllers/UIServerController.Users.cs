@@ -25,7 +25,7 @@ namespace BTCPayServer.Controllers
             UsersViewModel model,
             string sortOrder = null)
         {
-            model = this.ParseListQuery(model ?? new UsersViewModel());
+            model ??= new UsersViewModel();
 
             var usersQuery = _UserManager.Users;
             if (!string.IsNullOrWhiteSpace(model.SearchTerm))
@@ -56,6 +56,7 @@ namespace BTCPayServer.Controllers
                 .Include(user => user.UserRoles)
                 .Include(user => user.UserStores)
                 .ThenInclude(data => data.StoreData)
+                .Include(user => user.AccessRestrictions)
                 .Skip(model.Skip)
                 .Take(model.Count)
                 .ToListAsync())
@@ -76,7 +77,7 @@ namespace BTCPayServer.Controllers
                         Approved = u.RequiresApproval ? u.Approved : null,
                         Created = u.Created,
                         Roles = u.UserRoles.Select(role => role.RoleId),
-                        Disabled = u.IsDisabled,
+                        Disabled = u.AccessRestrictions.Any(r => r.Type == UserAccessRestrictionConstants.Administrative),
                         Stores = u.UserStores.OrderBy(s => !s.StoreData.Archived).ToList()
                     };
                 })
@@ -116,6 +117,7 @@ namespace BTCPayServer.Controllers
             if (user == null)
                 return NotFound();
 
+            var emailConfirmationRevoked = false;
             bool? propertiesChanged = null;
             bool? adminStatusChanged = null;
             bool? approvalStatusChanged = null;
@@ -128,6 +130,7 @@ namespace BTCPayServer.Controllers
             if (user.RequiresEmailConfirmation && viewModel.EmailConfirmed.HasValue && user.EmailConfirmed != viewModel.EmailConfirmed)
             {
                 user.EmailConfirmed = viewModel.EmailConfirmed.Value;
+                emailConfirmationRevoked = !user.EmailConfirmed;
                 propertiesChanged = true;
             }
 
@@ -199,6 +202,12 @@ namespace BTCPayServer.Controllers
             if (propertiesChanged is true)
             {
                 propertiesChanged = await _UserManager.UpdateAsync(user) is { Succeeded: true };
+                if (emailConfirmationRevoked)
+                {
+                    await _UserManager.UpdateSecurityStampAsync(user);
+                    _securityStampInvalidator.Invalidate(user.Id);
+                }
+
                 if (propertiesChanged is true && bypassMonetizationChanged)
                     _eventAggregator.Publish(new UserEvent.BypassMonetizationChanged(user, viewModel.BypassMonetization, Request.GetRequestBaseUrl()));
             }
@@ -236,6 +245,8 @@ namespace BTCPayServer.Controllers
                 return NotFound();
 
             var result = await _UserManager.ResetPasswordAsync(user, await _UserManager.GeneratePasswordResetTokenAsync(user), model.Password);
+            if (result.Succeeded)
+                _securityStampInvalidator.Invalidate(user.Id);
             TempData.SetStatusMessageModel(new StatusMessageModel
             {
                 Severity = result.Succeeded ? StatusMessageModel.StatusSeverity.Success : StatusMessageModel.StatusSeverity.Error,
@@ -447,9 +458,7 @@ namespace BTCPayServer.Controllers
         {
             var user = await _UserManager.FindByIdAsync(userId);
             if (user == null)
-            {
-                throw new ApplicationException($"Unable to load user with ID '{userId}'.");
-            }
+                return NotFound();
 
             var callbackUrl = await _callbackGenerator.ForEmailConfirmation(user);
             _eventAggregator.Publish(new UserEvent.ConfirmationEmailRequested(user, callbackUrl));

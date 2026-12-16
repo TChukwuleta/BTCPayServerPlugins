@@ -8,6 +8,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Threading.Tasks;
 using BTCPayServer.Plugins.Emails.Services;
 using BTCPayServer.Plugins.SatoshiTickets.Data;
+using MailKit;
 using MailKit.Net.Smtp;
 using Microsoft.Extensions.Logging;
 using MimeKit;
@@ -34,8 +35,11 @@ public class EmailService
 
     private async Task<EmailDispatchResult> SendBulkEmail(string storeId, IEnumerable<EmailRecipient> recipients)
     {
-        var settings = await (await _emailSender.GetEmailSender(storeId)).GetEmailSettings();
-        if (!settings.IsComplete())
+        if (await _emailSender.GetEmailSender(storeId) is not EmailSender sender)
+            return new EmailDispatchResult { IsSuccessful = false };
+
+        var settings = await sender.GetEmailSettings();
+        if (settings?.IsComplete() is not true)
             return new EmailDispatchResult { IsSuccessful = false };
 
         var recipientList = recipients.ToList();
@@ -43,29 +47,33 @@ public class EmailService
             return new EmailDispatchResult { IsSuccessful = true };
 
         var failedRecipients = new ConcurrentBag<string>();
-        await Parallel.ForEachAsync(recipientList, new ParallelOptions { MaxDegreeOfParallelism = 4 }, async (recipient, _) =>
+        await Parallel.ForEachAsync(recipientList, new ParallelOptions { MaxDegreeOfParallelism = 4 }, async (recipient, ct) =>
         {
-            using var client = await settings.CreateSmtpClient();
             try
             {
-                var message = new MimeMessage();
-                message.From.Add(MailboxAddress.Parse(settings.From));
-                message.To.Add(recipient.Address);
-                message.Subject = recipient.Subject;
-                message.Body = new TextPart("plain") { Text = recipient.MessageText };
-                await client.SendAsync(message);
+                using var client = await sender.CreateSmtpClient(settings);
+                try
+                {
+                    var message = new MimeMessage();
+                    message.From.Add(MailboxAddress.Parse(settings.From));
+                    message.To.Add(recipient.Address);
+                    message.Subject = recipient.Subject;
+                    message.Body = new TextPart("plain") { Text = recipient.MessageText };
+                    await client.SendAsync(message, ct);
+                }
+                finally
+                {
+                    if (client.IsConnected)
+                        await client.DisconnectAsync(true, ct);
+                }
             }
             catch (Exception ex)
             {
                 failedRecipients.Add(recipient.Address.ToString());
                 _logs.PayServer.LogError(ex, $"Error sending email to: {recipient.Address}");
             }
-            finally
-            {
-                if (client.IsConnected)
-                    await client.DisconnectAsync(true);
-            }
         });
+
         var failed = failedRecipients.ToList();
         return new EmailDispatchResult { IsSuccessful = failed.Count == 0, FailedRecipients = failed };
     }

@@ -48,7 +48,7 @@ namespace BTCPayServer.Services.PaymentRequests
             }
             else
             {
-                context.PaymentRequests.Update(entity);
+                context.Entry(entity).State = EntityState.Modified;
             }
 
             await context.SaveChangesAsync();
@@ -128,16 +128,16 @@ namespace BTCPayServer.Services.PaymentRequests
                 });
             }
         }
-        public async Task<PaymentRequestData[]> GetExpirablePaymentRequests(CancellationToken cancellationToken = default)
+        public async Task<(string Id, DateTimeOffset Expiry)[]> GetExpirablePaymentRequests(CancellationToken cancellationToken = default)
         {
             using var context = _ContextFactory.CreateContext();
-            var queryable = context.PaymentRequests.Include(data => data.StoreData).AsQueryable();
-            queryable =
-                queryable
+            var expirable = await context.PaymentRequests
                 .Where(data =>
                 (data.Status == Client.Models.PaymentRequestStatus.Pending || data.Status == Client.Models.PaymentRequestStatus.Processing) &&
-                data.Expiry != null);
-            return await queryable.ToArrayAsync(cancellationToken);
+                data.Expiry != null)
+                .Select(data => new { data.Id, Expiry = data.Expiry.Value })
+                .ToArrayAsync(cancellationToken);
+            return expirable.Select(data => (data.Id, data.Expiry)).ToArray();
         }
         public async Task<PaymentRequestData[]> FindPaymentRequests(PaymentRequestQuery query, CancellationToken cancellationToken = default)
         {
@@ -176,17 +176,19 @@ namespace BTCPayServer.Services.PaymentRequests
                 }
             }
 
-            if (!string.IsNullOrEmpty(query.LabelFilter))
+            if (query.LabelFilter is not null)
             {
                 if (string.IsNullOrEmpty(query.StoreId))
                     throw new InvalidOperationException("PaymentRequestQuery.StoreId should be specified for label filtering");
 
+                var labels = query.LabelFilter;
                 queryable = queryable.Where(pr =>
                     context.StoreLabelLinks.Any(l =>
                         l.StoreId == query.StoreId &&
                         l.ObjectId == pr.Id &&
                         l.StoreLabel.Type == WalletObjectData.Types.PaymentRequest &&
-                        l.StoreLabel.Text == query.LabelFilter.Trim()));
+                        // ReSharper disable once CSharp14OverloadResolutionWithSpanBreakingChange
+                        labels.Contains(l.StoreLabel.Text)));
             }
 
             queryable = queryable.Include(data => data.StoreData);
@@ -222,7 +224,15 @@ namespace BTCPayServer.Services.PaymentRequests
             return items;
         }
 
+        [Obsolete("Use the overload accepting PaymentRequestData.")]
         public async Task<InvoiceEntity[]> GetInvoicesForPaymentRequest(string paymentRequestId,
+            InvoiceQuery invoiceQuery = null)
+        {
+            var paymentRequest = await FindPaymentRequest(paymentRequestId, null);
+            return paymentRequest is null ? [] : await GetInvoicesForPaymentRequest(paymentRequest, invoiceQuery);
+        }
+
+        public async Task<InvoiceEntity[]> GetInvoicesForPaymentRequest(PaymentRequestData paymentRequest,
             InvoiceQuery invoiceQuery = null)
         {
             if (invoiceQuery == null)
@@ -230,9 +240,10 @@ namespace BTCPayServer.Services.PaymentRequests
                 invoiceQuery = new InvoiceQuery();
             }
 
-            invoiceQuery.OrderId = new[] { GetOrderIdForPaymentRequest(paymentRequestId) };
+            invoiceQuery.StoreId = new[] { paymentRequest.StoreDataId };
+            invoiceQuery.OrderId = new[] { GetOrderIdForPaymentRequest(paymentRequest.Id) };
             return (await _InvoiceRepository.GetInvoices(invoiceQuery))
-                .Where(i => i.InternalTags.Contains(GetInternalTag(paymentRequestId)))
+                .Where(i => i.InternalTags.Contains(GetInternalTag(paymentRequest.Id)))
                 .ToArray();
         }
 
@@ -274,6 +285,6 @@ namespace BTCPayServer.Services.PaymentRequests
         public string SearchText { get; set; }
         public DateTimeOffset? StartDate { get; set; }
         public DateTimeOffset? EndDate { get; set; }
-        public string LabelFilter { get; set; }
+        public string[] LabelFilter { get; set; }
     }
 }

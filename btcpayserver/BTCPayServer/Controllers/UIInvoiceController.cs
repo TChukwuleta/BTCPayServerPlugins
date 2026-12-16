@@ -7,29 +7,32 @@ using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Client.Models;
-using BTCPayServer.Services;
 using BTCPayServer.Data;
 using BTCPayServer.Events;
 using BTCPayServer.HostedServices;
 using BTCPayServer.Logging;
 using BTCPayServer.Payments;
+using BTCPayServer.Payouts;
+using BTCPayServer.Plugins.Translations;
+using BTCPayServer.Plugins.Webhooks;
 using BTCPayServer.Rating;
 using BTCPayServer.Security.Greenfield;
+using BTCPayServer.Services;
 using BTCPayServer.Services.Apps;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.PaymentRequests;
 using BTCPayServer.Services.Rates;
 using BTCPayServer.Services.Stores;
+using Dapper;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Localization;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Localization;
 using Newtonsoft.Json.Linq;
 using StoreData = BTCPayServer.Data.StoreData;
-using BTCPayServer.Payouts;
-using BTCPayServer.Plugins.Webhooks;
-using Microsoft.AspNetCore.Mvc.Localization;
-using Microsoft.Extensions.Localization;
 
 namespace BTCPayServer.Controllers
 {
@@ -47,7 +50,6 @@ namespace BTCPayServer.Controllers
         private readonly DefaultRulesCollection _defaultRules;
         private readonly ApplicationDbContextFactory _dbContextFactory;
         private readonly PullPaymentHostedService _paymentHostedService;
-        private readonly LanguageService _languageService;
         private readonly ExplorerClientProvider _ExplorerClients;
         private readonly InvoiceActivator _invoiceActivator;
         private readonly LinkGenerator _linkGenerator;
@@ -58,7 +60,6 @@ namespace BTCPayServer.Controllers
         private readonly AppService _appService;
         private readonly UriResolver _uriResolver;
         private readonly PermissionService _permissionService;
-
         public WebhookSender WebhookNotificationManager { get; }
         public IEnumerable<IGlobalCheckoutModelExtension> GlobalCheckoutModelExtensions { get; }
         public IStringLocalizer StringLocalizer { get; }
@@ -77,7 +78,6 @@ namespace BTCPayServer.Controllers
             ApplicationDbContextFactory dbContextFactory,
             PullPaymentHostedService paymentHostedService,
             WebhookSender webhookNotificationManager,
-            LanguageService languageService,
             ExplorerClientProvider explorerClients,
             InvoiceActivator invoiceActivator,
             LinkGenerator linkGenerator,
@@ -105,7 +105,6 @@ namespace BTCPayServer.Controllers
             _dbContextFactory = dbContextFactory;
             _paymentHostedService = paymentHostedService;
             WebhookNotificationManager = webhookNotificationManager;
-            _languageService = languageService;
             this._ExplorerClients = explorerClients;
             _invoiceActivator = invoiceActivator;
             _linkGenerator = linkGenerator;
@@ -150,7 +149,7 @@ namespace BTCPayServer.Controllers
                     Checkout = { RedirectURL = redirectUrl },
                     Receipt = new InvoiceDataBase.ReceiptOptions { Enabled = false }
                 };
-            if (prData.ReferenceId is not null or "")
+            if (!string.IsNullOrEmpty(prData.ReferenceId))
                 invoiceRequest.AdditionalSearchTerms = [prData.ReferenceId];
             var additionalTags = new List<string> { PaymentRequestRepository.GetInternalTag(id) };
             return await CreateInvoiceCoreRaw(invoiceRequest, storeData, request.GetAbsoluteRoot(), additionalTags, cancellationToken);
@@ -179,8 +178,7 @@ namespace BTCPayServer.Controllers
                 entity.Price = 0.0m;
                 entity.Type = InvoiceType.TopUp;
             }
-            entity.SpeedPolicy = invoice.Checkout.SpeedPolicy ?? store.SpeedPolicy;
-            entity.DefaultLanguage = invoice.Checkout.DefaultLanguage;
+            entity.SpeedPolicy = (invoice.Checkout.SpeedPolicy ?? store.SpeedPolicy).Normalize();
             if (invoice.Checkout.DefaultPaymentMethod is not null && PaymentMethodId.TryParse(invoice.Checkout.DefaultPaymentMethod, out var paymentMethodId))
             {
                 entity.DefaultPaymentMethod = paymentMethodId;
@@ -229,13 +227,15 @@ namespace BTCPayServer.Controllers
                 taxIncluded = Math.Min(taxIncluded, entity.Price);
                 entity.Metadata.TaxIncluded = taxIncluded;
             }
+            if (entity.Type != InvoiceType.TopUp && entity.Price == 0m && !storeBlob.AllowZeroAmountInvoices)
+                throw new BitpayHttpException(400, "Zero-amount invoice creation is disabled for this store.");
 
             var getAppsTaggingStore = _InvoiceRepository.GetAppsTaggingStore(store.Id);
             entity.Status = InvoiceStatus.New;
             entity.UpdateTotals();
 
 
-            var creationContext = new InvoiceCreationContext(store, storeBlob, entity, logs, _handlers, invoicePaymentMethodFilter);
+            var creationContext = new InvoiceCreationContext(store, storeBlob, entity, logs, _handlers, invoicePaymentMethodFilter, _InvoiceRepository);
             creationContext.SetLazyActivation(entity.LazyPaymentMethods);
             foreach (var term in additionalSearchTerms ?? Array.Empty<string>())
                 creationContext.AdditionalSearchTerms.Add(term);
@@ -246,6 +246,7 @@ namespace BTCPayServer.Controllers
                 await FetchRates(creationContext, cancellationToken);
 
                 await creationContext.CreatePaymentPrompts();
+
                 var contexts = creationContext.PaymentMethodContexts
                                               .Where(s => s.Value.Status is PaymentMethodContext.ContextStatus.WaitingForActivation or PaymentMethodContext.ContextStatus.Created)
                                               .Select(s => s.Value)
@@ -255,7 +256,7 @@ namespace BTCPayServer.Controllers
                     var message = new StringBuilder();
                     if (!store.GetPaymentMethodConfigs(_handlers).Any())
                         message.AppendLine(
-                            "No wallet has been linked to your BTCPay Store. See the following link for more information on how to connect your store and wallet. (https://docs.btcpayserver.org/WalletSetup/)");
+                            "No wallet has been linked to your BTCPay Store. See the following link for more information on how to connect your store and wallet. (https://docs.btcpayserver.org/Users/#set-up-a-wallet)");
                     else
                     {
                         message.AppendLine("Error retrieving a matching payment method or rate.");

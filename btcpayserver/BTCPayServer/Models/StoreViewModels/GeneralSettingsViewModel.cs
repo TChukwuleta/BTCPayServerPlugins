@@ -1,7 +1,10 @@
+using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using BTCPayServer.Client.Models;
+using BTCPayServer.Services.Rates;
 using BTCPayServer.Validation;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Rendering;
 
 namespace BTCPayServer.Models.StoreViewModels
 {
@@ -17,10 +20,14 @@ namespace BTCPayServer.Models.StoreViewModels
         [MinLength(1)]
         public string StoreName { get; set; }
 
-        [Uri]
+        [Uri("http", "https")]
         [Display(Name = "Store Website")]
         [MaxLength(500)]
         public string StoreWebsite { get; set; }
+
+        [Display(Name = "Storefront language")]
+        public string StorefrontLanguage { get; set; }
+        public List<SelectListItem> StorefrontLanguages { get; set; } = new();
 
         [Display(Name = "Brand Color")]
         public string BrandColor { get; set; }
@@ -30,10 +37,12 @@ namespace BTCPayServer.Models.StoreViewModels
 
         [Display(Name = "Logo")]
         public IFormFile LogoFile { get; set; }
+        [MaxLength(LengthLimits.MaxUrlLength)]
         public string LogoUrl { get; set; }
 
         [Display(Name = "Custom CSS")]
         public IFormFile CssFile { get; set; }
+        [MaxLength(LengthLimits.MaxUrlLength)]
         public string CssUrl { get; set; }
 
         public bool Archived { get; set; }
@@ -53,7 +62,7 @@ namespace BTCPayServer.Models.StoreViewModels
         public double PaymentTolerance { get; set; }
 
         [Display(Name = "Default currency")]
-        [MaxLength(10)]
+        [MaxLength(CurrencyNameTable.MaxCurrencyCodeLength)]
         public string DefaultCurrency { get; set; }
 
         [Display(Name = "Additional rates to track")]

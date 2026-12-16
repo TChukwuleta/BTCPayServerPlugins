@@ -14,6 +14,7 @@ using BTCPayServer.Events;
 using BTCPayServer.Plugins.Emails.Services;
 using BTCPayServer.Plugins.Emails.Views;
 using BTCPayServer.Security;
+using BTCPayServer.Security.Greenfield;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Apps;
 using BTCPayServer.Services.Invoices;
@@ -48,7 +49,7 @@ public partial class UIOfferingController(
 ) : UISubscriptionControllerBase(dbContextFactory, linkGenerator, stringLocalizer, subsService)
 {
     [HttpPost("stores/{storeId}/offerings/{offeringId}/new-subscriber")]
-    [Authorize(Policy = SubscriptionsPolicies.CanModifyOfferings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    [Authorize(Policy = SubscriptionsPolicies.CanManageSubscribers, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> NewSubscriber(
         string storeId, string offeringId,
         string planId,
@@ -84,6 +85,7 @@ public partial class UIOfferingController(
     }
 
     [HttpGet("stores/{storeId}/offerings")]
+    [Authorize(Policy = SubscriptionsPolicies.CanModifyOfferings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public IActionResult CreateOffering(string storeId)
     {
         return View();
@@ -147,12 +149,28 @@ public partial class UIOfferingController(
             await ctx.SaveChangesAsync();
             TempData.SetStatusSuccess(StringLocalizer["Subscriber {0} deleted", subName]);
         }
+        else if (command is "credit" or "charge" && amount is > GreenfieldConstants.MaxAmount)
+        {
+            TempData.SetStatusMessageModel(new()
+            {
+                Severity = StatusMessageModel.StatusSeverity.Error,
+                Html = StringLocalizer["The amount must be at most {0}", GreenfieldConstants.MaxAmount]
+            });
+        }
+        else if (command is "credit" or "charge" && description?.Length > GreenfieldOfferingController.MaxCreditDescriptionLength)
+        {
+            TempData.SetStatusMessageModel(new()
+            {
+                Severity = StatusMessageModel.StatusSeverity.Error,
+                Html = StringLocalizer["The description must be at most {0} characters", GreenfieldOfferingController.MaxCreditDescriptionLength]
+            });
+        }
         else if (command is "credit" or "charge" && amount is > 0)
         {
             var message = command is "credit"
                 ? StringLocalizer["Subscriber {0} has been credited", subName]
                 : StringLocalizer["Subscriber {0} has been charged", subName];
-            await SubsService.UpdateCredit(
+            var balance = await SubsService.UpdateCredit(
                 new SubscriptionHostedService.UpdateCreditParameters()
                 {
                     SubscriberId = sub.Id,
@@ -161,7 +179,18 @@ public partial class UIOfferingController(
                     Charge = command is "charge" ? amount.Value : 0.0m,
                     AllowOverdraft = true
                 });
-            TempData.SetStatusSuccess(message);
+            if (balance is null)
+            {
+                TempData.SetStatusMessageModel(new()
+                {
+                    Severity = StatusMessageModel.StatusSeverity.Error,
+                    Html = StringLocalizer["Unable to update credit balance."]
+                });
+            }
+            else
+            {
+                TempData.SetStatusSuccess(message);
+            }
         }
         else if (command is "refund" && amount is > 0)
         {
@@ -239,6 +268,7 @@ public partial class UIOfferingController(
         => RedirectToAction(nameof(Offering), new { storeId, offeringId, section = section });
 
     [HttpPost("stores/{storeId}/offerings")]
+    [Authorize(Policy = SubscriptionsPolicies.CanModifyOfferings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> CreateOffering(string storeId, CreateOfferingViewModel vm, string? command = null)
     {
         if (env.CheatMode && command == "create-fake")
@@ -274,6 +304,7 @@ public partial class UIOfferingController(
     static string Predicate(string condition) => $"$ ?({condition})";
 
     [HttpPost("stores/{storeId}/offerings/{offeringId}/Mails")]
+    [Authorize(Policy = SubscriptionsPolicies.CanModifyOfferings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> SaveMailSettings(string storeId, string offeringId, SubscriptionsViewModel vm, string? addEmailRule = null)
     {
         await using var ctx = DbContextFactory.CreateContext();
@@ -320,8 +351,11 @@ public partial class UIOfferingController(
 
     [HttpGet("stores/{storeId}/offerings/{offeringId}/{section}")]
     public async Task<IActionResult> Offering(string storeId, string offeringId, SubscriptionSection section = SubscriptionSection.Plans,
-        string? checkoutPlanId = null, string? searchTerm = null)
+        string? planCheckoutId = null, string? searchTerm = null)
     {
+        if (section == SubscriptionSection.Subscribers &&
+            !(await authorizationService.AuthorizeAsync(User, storeId, SubscriptionsPolicies.CanManageSubscribers)).Succeeded)
+            return Forbid();
         await using var ctx = DbContextFactory.CreateContext();
         var offering = await ctx.Offerings.GetOfferingData(offeringId, storeId);
         if (offering is null)
@@ -330,9 +364,9 @@ public partial class UIOfferingController(
             .Where(p => p.OfferingId == offeringId)
             .ToListAsync();
 
-        if (checkoutPlanId is not null)
+        if (planCheckoutId is not null)
         {
-            var checkout = await ctx.PlanCheckouts.GetCheckout(checkoutPlanId);
+            var checkout = await ctx.PlanCheckouts.GetCheckout(planCheckoutId);
             if (checkout is not null && checkout.Subscriber is { Customer: { } cust })
                 TempData.SetStatusSuccess(StringLocalizer["Subscriber '{0}' successfully created", cust.GetPrimaryIdentity() ?? ""]);
         }
@@ -455,6 +489,7 @@ public partial class UIOfferingController(
     }
 
     [HttpPost("stores/{storeId}/offerings/{offeringId}/configure")]
+    [Authorize(Policy = SubscriptionsPolicies.CanModifyOfferings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> ConfigureOffering(
         string storeId,
         string offeringId,
@@ -643,7 +678,7 @@ public partial class UIOfferingController(
         plan.OptimisticActivation = vm.OptimisticActivation;
         plan.Renewable = vm.Renewable;
         plan.RecurringType = vm.RecurringType;
-        plan.OfferingId = vm.OfferingId;
+        plan.OfferingId = offering.Id;
         plan.PlanChanges ??= new();
 
         foreach (var vmPC in vm.PlanChanges)

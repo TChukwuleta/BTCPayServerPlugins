@@ -14,35 +14,51 @@
             ],
             "post": {
                 "operationId": "PullPayments_LinkBoltcard",
-                "summary": "Link a boltcard to a pull payment",
-                "description": "Linking a boltcard to a pull payment will allow you to pay via NFC with it, the money will be sent from the pull payment. The boltcard keys are generated using [Deterministic Boltcard Key Generation](https://github.com/boltcard/boltcard/blob/main/docs/DETERMINISTIC.md).",
+                "summary": "Program or reset a Boltcard",
+                "description": "Use the pull payment link to request [deterministic keys](https://github.com/boltcard/boltcard/blob/main/docs/DETERMINISTIC.md) for the NFC programmer. To move a card, first request a reset from its current pull payment. A verified reset allows the next setup to use a different pull payment even if the programmer does not finish wiping the card. Requesting reset keys does not disable payments.",
+                "parameters": [
+                    {
+                        "name": "onExisting",
+                        "in": "query",
+                        "description": "Overrides the operation in the request body for NFC programmer links.",
+                        "schema": {
+                            "type": "string",
+                            "enum": ["UpdateVersion", "Reset"]
+                        }
+                    }
+                ],
                 "requestBody": {
+                    "description": "The JSON request body must not exceed 16 KiB. Unknown properties are ignored.",
                     "content": {
                         "application/json": {
                             "schema": {
-                                "required": [
-                                    "UID"
+                                "oneOf": [
+                                    { "required": ["UID"] },
+                                    { "required": ["LNURLW"] }
                                 ],
                                 "type": "object",
                                 "properties": {
                                     "UID": {
                                         "type": "string",
                                         "example": "46ab87ff36a3b7",
-                                        "description": "The `UID` of the NTag424",
+                                        "description": "The 7-byte NTAG424 UID in hexadecimal for setup.",
                                         "nullable": false
+                                    },
+                                    "LNURLW": {
+                                        "type": "string",
+                                        "description": "The URL read from the card. Reset requires both the encrypted card data (`p`) and a valid authentication code (`c`)."
                                     },
                                     "onExisting": {
                                         "type": "string",
                                         "x-enumNames": [
-                                            "KeepVersion",
-                                            "UpdateVersion"
+                                            "UpdateVersion",
+                                            "Reset"
                                         ],
                                         "enum": [
-                                            "KeepVersion",
-                                            "UpdateVersion"
+                                            "UpdateVersion",
+                                            "Reset"
                                         ],
-                                        "default": "UpdateVersion",
-                                        "description": "What to do if the boltcard is already linked.\n * `KeepVersion` will return the keys (K0-K4) that are already registered.\n * `UpdateVersion` will increment the version of the key, and thus return different keys (K0-K4). (See [Deterministic Boltcard Key Generation](https://github.com/boltcard/boltcard/blob/main/docs/DETERMINISTIC.md))"
+                                        "description": "Omit for a card that is not yet linked. `UpdateVersion` programs the card with new keys and consumes any reset authorization. `Reset` returns the current card keys and allows reprogramming."
                                     }
                                 }
                             }
@@ -51,7 +67,7 @@
                 },
                 "responses": {
                     "200": {
-                        "description": "The boltcard has been linked to the pull payment.",
+                        "description": "The keys to program or reset the card.",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -95,6 +111,19 @@
                                 }
                             }
                         }
+                    },
+                    "422": {
+                        "description": "Invalid card data, missing reset proof, or the card is already linked and cannot be reassigned.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/ValidationProblemDetails"
+                                }
+                            }
+                        }
+                    },
+                    "413": {
+                        "description": "The request body exceeds 16 KiB."
                     },
                     "404": {
                         "description": "The pull payment has not been found. Well-known error code is: `pullpayment-not-found`",
@@ -631,11 +660,8 @@
                 "security": []
             }
         },
-        "/api/v1/stores/{storeId}/payouts/{payoutId}": {
+        "/api/v1/payouts/{payoutId}": {
             "parameters": [
-                {
-                    "$ref": "#/components/parameters/StoreId"
-                },
                 {
                     "name": "payoutId",
                     "in": "path",
@@ -671,7 +697,7 @@
                 "security": [
                     {
                         "API_Key": [
-                            "btcpay.store.canmanagepullpayments"
+                            "btcpay.store.canviewpayouts"
                         ],
                         "Basic": []
                     }
@@ -695,7 +721,7 @@
                                         "type": "string",
                                         "nullable": true,
                                         "example": "kraken(BTC_USD)",
-                                        "description": "The rate rule to calculate the rate of the payout. This can also be a fixed decimal. (if null or unspecified, will use the same rate setting as the store's settings)"
+                                        "description": "The rate rule to calculate the rate of the payout. This can also be a fixed decimal. (if null or unspecified, will use the same rate setting as the store's settings). Specifying it additionally requires the `btcpay.store.cancreatepullpayments` permission."
                                     }
                                 }
                             }
@@ -743,7 +769,7 @@
                 "security": [
                     {
                         "API_Key": [
-                            "btcpay.store.canmanagepullpayments"
+                            "btcpay.store.canmanagepayouts"
                         ],
                         "Basic": []
                     }
@@ -767,18 +793,15 @@
                 "security": [
                     {
                         "API_Key": [
-                            "btcpay.store.canmanagepullpayments"
+                            "btcpay.store.canmanagepayouts"
                         ],
                         "Basic": []
                     }
                 ]
             }
         },
-        "/api/v1/stores/{storeId}/payouts/{payoutId}/mark-paid": {
+        "/api/v1/payouts/{payoutId}/mark-paid": {
             "parameters": [
-                {
-                    "$ref": "#/components/parameters/StoreId"
-                },
                 {
                     "name": "payoutId",
                     "in": "path",
@@ -792,7 +815,7 @@
             "post": {
                 "summary": "Mark Payout as Paid",
                 "operationId": "PullPayments_MarkPayoutPaid",
-                "description": "Mark a payout as paid",
+                "description": "Mark a payout as paid. Completed or cancelled payouts cannot be marked paid and return `400 invalid-state`.",
                 "responses": {
                     "200": {
                         "description": "The payout has been marked paid, transitioning to `Completed` state."
@@ -827,18 +850,15 @@
                 "security": [
                     {
                         "API_Key": [
-                            "btcpay.store.canmanagepullpayments"
+                            "btcpay.store.canmanagepayouts"
                         ],
                         "Basic": []
                     }
                 ]
             }
         },
-        "/api/v1/stores/{storeId}/payouts/{payoutId}/mark": {
+        "/api/v1/payouts/{payoutId}/mark": {
             "parameters": [
-                {
-                    "$ref": "#/components/parameters/StoreId"
-                },
                 {
                     "name": "payoutId",
                     "in": "path",
@@ -852,7 +872,7 @@
             "post": {
                 "summary": "Mark Payout",
                 "operationId": "PullPayments_MarkPayout",
-                "description": "Mark a payout with a state",
+                "description": "Mark a payout with a state. Completed and cancelled payouts are final and cannot transition to another state; attempts return `400 invalid-state`.",
                 "requestBody": {
                     "content": {
                         "application/json": {
@@ -904,7 +924,7 @@
                 "security": [
                     {
                         "API_Key": [
-                            "btcpay.store.canmanagepullpayments"
+                            "btcpay.store.canmanagepayouts"
                         ],
                         "Basic": []
                     }
@@ -937,6 +957,8 @@
                     "amount": {
                         "type": "string",
                         "format": "decimal",
+                        "minimum": 0,
+                        "exclusiveMinimum": true,
                         "example": "10399.18",
                         "description": "The amount of the payout in the currency of the pull payment (eg. USD)."
                     },

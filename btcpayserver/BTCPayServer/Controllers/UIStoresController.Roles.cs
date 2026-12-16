@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
@@ -79,6 +80,11 @@ public partial class UIStoresController
         {
             successMessage = StringLocalizer["Role created"];
             role = viewModel.Role;
+            if (role?.Contains("::", StringComparison.Ordinal) is true)
+            {
+                ModelState.AddModelError(nameof(viewModel.Role), StringLocalizer["Role names cannot contain '::'"]);
+                return View(viewModel);
+            }
             roleId = new StoreRoleId(storeId, role);
         }
         else
@@ -122,9 +128,9 @@ public partial class UIStoresController
         [FromServices] StoreRepository storeRepository,
         string role)
     {
-        var roleId = await storeRepository.ResolveStoreRoleId(storeId, role);
-        if (roleId == null)
+        if (string.IsNullOrWhiteSpace(role) || role.Contains("::", StringComparison.Ordinal))
             return NotFound();
+        var roleId = new StoreRoleId(storeId, role);
 
         var roleData = await storeRepository.GetStoreRole(roleId, true);
         if (roleData == null)
@@ -146,9 +152,9 @@ public partial class UIStoresController
         [FromServices] StoreRepository storeRepository,
         string role)
     {
-        var roleId = await storeRepository.ResolveStoreRoleId(storeId, role);
-        if (roleId == null)
+        if (string.IsNullOrWhiteSpace(role) || role.Contains("::", StringComparison.Ordinal))
             return NotFound();
+        var roleId = new StoreRoleId(storeId, role);
 
         var roleData = await storeRepository.GetStoreRole(roleId, true);
         if (roleData == null)

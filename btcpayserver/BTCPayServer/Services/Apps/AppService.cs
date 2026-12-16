@@ -108,7 +108,7 @@ namespace BTCPayServer.Services.Apps
                 {
                     Date = entities.Key,
                     Label = entities.Key.ToString("MMM dd", CultureInfo.InvariantCulture),
-                    SalesCount = entities.Count()
+                    SalesCount = entities.Sum(entity => entity.Count)
                 }).ToList();
 
             // fill up the gaps
@@ -144,6 +144,7 @@ namespace BTCPayServer.Services.Apps
         {
             public string ItemCode { get; set; } = string.Empty;
             public decimal FiatPrice { get; set; }
+            public int Count { get; set; } = 1;
             public DateTime Date { get; set; }
         }
 
@@ -152,7 +153,7 @@ namespace BTCPayServer.Services.Apps
             return (res, e) =>
             {
                 // flatten single items from POS data
-                var data = e.Metadata.PosData?.ToObject<PosAppData>();
+                var data = e.Metadata.PosData is { } posData ? PosAppData.TryParse(posData) : null;
                 var hasCart = data is { Cart.Length: > 0 };
                 var hasAmounts = data is { Amounts.Length: > 0 };
                 var date = e.InvoiceTime.Date;
@@ -162,18 +163,16 @@ namespace BTCPayServer.Services.Apps
                     foreach (var lineItem in data!.Cart)
                     {
                         var item = items.FirstOrDefault(p => p.Id == lineItem.Id);
-                        if (item == null)
+                        if (item == null || lineItem.Count <= 0)
                             continue;
 
-                        for (var i = 0; i < lineItem.Count; i++)
+                        res.Add(new InvoiceStatsItem
                         {
-                            res.Add(new InvoiceStatsItem
-                            {
-                                ItemCode = item.Id,
-                                FiatPrice = lineItem.Price,
-                                Date = date
-                            });
-                        }
+                            ItemCode = item.Id,
+                            FiatPrice = lineItem.Price,
+                            Count = lineItem.Count,
+                            Date = date
+                        });
                     }
                 }
                 if (hasAmounts)
@@ -417,13 +416,13 @@ retry:
                 CrowdfundAppType.AppType => "PerksTemplate",
                 _ => "Template"
             };
-            var settings = JObject.Parse(row.settings);
+            var settings = JsonParser.ParseObject(row.settings);
             if (!settings.TryGetValue(templatePath, out var template))
                 return;
 
             var items = template.Type switch
             {
-                JTokenType.String => JArray.Parse(template.Value<string>()!),
+                JTokenType.String => JsonParser.ParseArray(template.Value<string>()!),
                 JTokenType.Array => (JArray)template,
                 _ => null
             };
@@ -462,7 +461,7 @@ retry:
             }
             else
             {
-                ctx.Apps.Update(app);
+                ctx.Entry(app).State = EntityState.Modified;
                 ctx.Entry(app).Property(data => data.Created).IsModified = false;
                 ctx.Entry(app).Property(data => data.Id).IsModified = false;
                 ctx.Entry(app).Property(data => data.AppType).IsModified = false;
@@ -482,7 +481,7 @@ retry:
             result = null;
             try
             {
-                result = JObject.Parse(json);
+                result = JsonParser.ParseObject(json);
                 return true;
             }
             catch
@@ -516,14 +515,14 @@ retry:
                         JObject v2 => v2["value"]?.Value<decimal>() ?? 0m,
                         _ => 0m
                     };
-                    if (int.TryParse(countStr, out var count))
-                    {
-                        cartItems.Add(new AppCartItem { Id = id, Title = title, Count = count, Price = price });
-                    }
+                    if (!int.TryParse(countStr, out var count) || count <= 0 || price < 0)
+                        return false;
+                    _ = price * count;
+                    cartItems.Add(new AppCartItem { Id = id, Title = title, Count = count, Price = price });
                 }
                 return true;
             }
-            catch (FormatException)
+            catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException)
             {
                 return false;
             }

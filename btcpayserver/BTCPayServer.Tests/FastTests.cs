@@ -3,8 +3,12 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -12,23 +16,31 @@ using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Controllers;
-using BTCPayServer.Plugins;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Configuration;
 using BTCPayServer.Data;
+using BTCPayServer.Data.Subscriptions;
 using BTCPayServer.HostedServices;
 using BTCPayServer.Hosting;
 using BTCPayServer.JsonConverters;
 using BTCPayServer.Payments;
+using BTCPayServer.Payments.Bitcoin;
+using BTCPayServer.Plugins.Wallets.Views.ViewModels;
 using BTCPayServer.Rating;
+using BTCPayServer.Security;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Apps;
 using BTCPayServer.Services.Fees;
 using BTCPayServer.Services.Invoices;
+using BTCPayServer.Services.Labels;
 using BTCPayServer.Services.Rates;
 using BTCPayServer.Services.Wallets;
+using BTCPayServer.Services.Wallets.Import;
+using BTCPayServer.Services.WalletFileParsing;
 using BTCPayServer.Validation;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Configuration.Memory;
 using Microsoft.Extensions.DependencyInjection;
@@ -51,6 +63,177 @@ namespace BTCPayServer.Tests
         public FastTests(ITestOutputHelper helper) : base(helper)
         {
         }
+
+        private ServiceProvider CreateLightningServices()
+        {
+            var services = new ServiceCollection();
+            services.AddSingleton(new BTCPayServerOptions());
+            services.AddBTCPayServer(new ConfigurationBuilder().Build(), BTCPayLogs);
+            return services.BuildServiceProvider();
+        }
+
+        [Fact]
+        public async Task LightningConnectionsArePooledByCertificateThumbprint()
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            using var certificate = new CertificateRequest("CN=lnd", key, HashAlgorithmName.SHA256)
+                .CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+            using var server = new FakeServer();
+            await server.Start(certificate);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await using var provider = CreateLightningServices();
+            var factory = provider.GetRequiredService<LightningClientFactoryService>();
+            var network = CreateNetworkProvider(ChainName.Regtest).GetNetwork<BTCPayNetwork>("BTC");
+            var connection = $"type=lnd-rest;server={server.ServerUri};macaroon=00";
+            var hash = certificate.GetCertHash(HashAlgorithmName.SHA256);
+            var pinned = $"{connection};certthumbprint={Convert.ToHexString(hash)}";
+
+            async Task<string> GetConnectionId(string connectionString, string expectedAlias)
+            {
+                var client = factory.Create(connectionString, network, allowUnsafe: true);
+                var info = client.GetInfo(timeout.Token);
+                var request = await server.GetNextRequest(timeout.Token);
+                var id = request.Connection.Id;
+                await request.Response.WriteAsync("{\"alias\":\"pinned-lnd\"}", timeout.Token);
+                server.Done();
+                Assert.Equal(expectedAlias, (await info).Alias);
+                return id;
+            }
+
+            var id = await GetConnectionId(pinned, "pinned-lnd");
+            var formatted = BitConverter.ToString(hash).Replace('-', ':').ToLowerInvariant();
+            var phoenixd = $"type=phoenixd;server={server.ServerUri};password=test;certthumbprint={formatted}";
+            Assert.Equal(id, await GetConnectionId(phoenixd, "Phoenixd"));
+
+            var wrongPin = factory.Create($"{connection};certthumbprint={new string('0', 64)}", network, allowUnsafe: true);
+            await Assert.ThrowsAsync<HttpRequestException>(() => wrongPin.GetInfo(timeout.Token));
+            var unpinned = factory.Create(connection, network, allowUnsafe: true);
+            await Assert.ThrowsAsync<HttpRequestException>(() => unpinned.GetInfo(timeout.Token));
+            var restricted = factory.Create(connection, network, allowUnsafe: false);
+            var error = await Assert.ThrowsAsync<HttpRequestException>(() => restricted.GetInfo(timeout.Token));
+            Assert.Contains("does not resolve to an allowed network address", error.Message);
+        }
+
+        [Theory]
+        [InlineData("https://node.example.com", true, "SHA256", '0', 2)]
+        [InlineData("https://node.example.com", true, "SHA256", 'z', 64)]
+        [InlineData("http://node.example.com", true, "HTTPS")]
+        [InlineData("https://node.example.com", false, "administrator")]
+        [InlineData("https://node.onion", true, "onion")]
+        public void RejectsInvalidLightningCertificatePins(string server, bool allowUnsafe, string reason, char digit = '0', int length = 64)
+        {
+            using var provider = CreateLightningServices();
+            var factory = provider.GetRequiredService<LightningClientFactoryService>();
+            var network = CreateNetworkProvider(ChainName.Regtest).GetNetwork<BTCPayNetwork>("BTC");
+            var connection = $"type=phoenixd;server={server};password=test;certthumbprint={new string(digit, length)}";
+            var error = Assert.Throws<FormatException>(() => factory.Create(connection, network, allowUnsafe));
+            Assert.Contains("certthumbprint", error.Message);
+            Assert.Contains(reason, error.Message);
+        }
+
+        [Theory]
+        [InlineData("formId", "SELECT 1")]
+        [InlineData("formId", "SELECT 2")]
+        [InlineData("FormId", "SELECT 1")]
+        public void RouteStoreResolverRejectsDuplicateRouteValues(string routeValue, string sql)
+        {
+            BuiltInPermissionScopeProvider.RouteValueToStoreIdQuery[] queries =
+            [
+                new("formId", "SELECT 1"),
+                new(routeValue, sql)
+            ];
+
+            Assert.Throws<ArgumentException>(() => new RouteStoreResolver(queries, null!, null!));
+        }
+
+        [Fact]
+        public void RoundDownRejectsOverflow()
+        {
+            Assert.Equal(0.00014729m, BTCPayServer.Extensions.RoundDown(0.00014729443m, 8));
+            Assert.Throws<OverflowException>(() => BTCPayServer.Extensions.RoundDown(decimal.MaxValue, 1));
+        }
+
+        [Fact]
+        public void BTCPayServerClientEscapesPathIdentifiers()
+        {
+            var client = new RequestInspectingClient(new Uri("https://example.com/root/"));
+            var request = client.CreateRequest($"api/v1/stores/{"../users/me"}/webhooks/{"delivery/../x"}?email={"a+b@example.com"}");
+
+            Assert.Equal("https://example.com/root/api/v1/stores/..%2Fusers%2Fme/webhooks/delivery%2F..%2Fx?email=a%2Bb%40example.com", request.RequestUri!.AbsoluteUri);
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.BadRequest, "{")]
+        [InlineData(HttpStatusCode.Forbidden, "{")]
+        [InlineData(HttpStatusCode.UnprocessableEntity, "{")]
+        [InlineData(HttpStatusCode.UnprocessableEntity, "[null]")]
+        public async Task BTCPayServerClientFallsBackToHttpExceptionForMalformedJsonErrors(HttpStatusCode statusCode, string content)
+        {
+            using var httpClient = new HttpClient(new TestHttpMessageHandler(_ => new HttpResponseMessage(statusCode)
+            {
+                Content = new StringContent(content, Encoding.UTF8, "application/json")
+            }));
+            var client = new BTCPayServerClient(new Uri("https://example.com/"), httpClient);
+
+            var exception = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                client.SendHttpRequest($"api/v1/test", queryPayload: null, method: HttpMethod.Get));
+
+            Assert.Equal(statusCode, exception.StatusCode);
+        }
+
+        [Fact]
+        public void CreateTransactionTagModelsIgnoresInvalidCpfpOutpoints()
+        {
+            const string txId = "aecb52b892f5e12454b3ee1ad554ffe28c1cca35ffdfaa441c74a30cf7a279f0";
+            var transactionInfo = new WalletTransactionInfo(new WalletId("store", "BTC"));
+            transactionInfo.LabelColors.Add(WalletObjectData.Types.CPFP, "#000000");
+            transactionInfo.Attachments.Add(new Attachment(WalletObjectData.Types.CPFP, linkData: new JObject
+            {
+                ["outpoints"] = new JArray($"{txId}-1", "invalid")
+            }));
+
+            var model = Assert.Single(new LabelService(null!).CreateTransactionTagModels(
+                transactionInfo, new DefaultHttpContext().Request));
+
+            Assert.Contains(txId, model.Tooltip);
+            Assert.DoesNotContain("invalid", model.Tooltip);
+        }
+
+        [Theory]
+        [InlineData("https://example.com/details", "https://example.com/details")]
+        [InlineData("/wallet/transactions", null)]
+        [InlineData("#", "#")]
+        [InlineData("javascript:alert(1)", null)]
+        [InlineData("data:text/html,<script>alert(1)</script>", null)]
+        [InlineData("//example.com/details", null)]
+        public void CreateTransactionTagModelsOnlyAllowsSafeCustomAttachmentLinks(string link, string expected)
+        {
+            const string type = "custom";
+            var transactionInfo = new WalletTransactionInfo(new WalletId("store", "BTC"));
+            transactionInfo.LabelColors.Add(type, "#000000");
+            transactionInfo.Attachments.Add(new Attachment(type, data: new JObject
+            {
+                ["link"] = link
+            }));
+
+            var model = Assert.Single(new LabelService(null!).CreateTransactionTagModels(
+                transactionInfo, new DefaultHttpContext().Request));
+
+            Assert.Equal(expected, model.Link);
+        }
+
+        private class RequestInspectingClient : BTCPayServerClient
+        {
+            public RequestInspectingClient(Uri btcpayHost) : base(btcpayHost)
+            {
+            }
+
+            public HttpRequestMessage CreateRequest(FormattableString path)
+            {
+                return CreateHttpRequest(path);
+            }
+        }
+
         class DockerImage
         {
             public string User { get; private set; }
@@ -149,6 +332,20 @@ namespace BTCPayServer.Tests
             CanParseDecimalsCore("{\"qty\": \"6.1e-7\"}", 6.1e-7m);
         }
 
+        [Theory]
+        [InlineData("https://lnd:secret@lnd.example.com:8080/", "https://***@lnd.example.com:8080/")]
+        [InlineData("https://bob@host.example.com/path/bob", "https://***@host.example.com/path/bob")]
+        [InlineData("https://user:p%C3%A9ss@host.example.com/x?q=user", "https://***@host.example.com/x?q=user")]
+        [InlineData("https://host.example.com/path/bob", "https://host.example.com/path/bob")]
+        public void CanRemoveUserInfo(string uri, string expected)
+        {
+            var actual = new Uri(uri).RemoveUserInfo();
+            Assert.Equal(expected, actual);
+            Assert.DoesNotContain("secret", actual);
+            Assert.DoesNotContain("p%C3%A9ss", actual);
+            Assert.DoesNotContain("péss", actual);
+        }
+
         [Fact]
         public void CanInterpolateOrBound()
         {
@@ -192,6 +389,27 @@ namespace BTCPayServer.Tests
             Assert.Equal(expected, d.Qty);
         }
 
+        [Theory]
+        [InlineData(12)]
+        [InlineData(-12)]
+        public void PublicLinkExpirationRejectsPartialDays(int hours)
+        {
+            var duration = TimeSpan.FromHours(hours);
+            Assert.Throws<JsonSerializationException>(() => JsonConvert.SerializeObject(new UpdateStoreRequest
+            {
+                PublicInvoiceExpiration = duration
+            }));
+            Assert.Throws<JsonSerializationException>(() => JsonConvert.SerializeObject(new InvoiceDataBase.ReceiptOptions
+            {
+                PublicReceiptExpiration = duration
+            }));
+            var value = duration.ToString("c", CultureInfo.InvariantCulture);
+            Assert.Throws<NBitcoin.JsonConverters.JsonObjectException>(() => JsonConvert.DeserializeObject<UpdateStoreRequest>(
+                new JObject { ["publicInvoiceExpiration"] = value }.ToString()));
+            Assert.Throws<NBitcoin.JsonConverters.JsonObjectException>(() => JsonConvert.DeserializeObject<InvoiceDataBase.ReceiptOptions>(
+                new JObject { ["publicReceiptExpiration"] = value }.ToString()));
+        }
+
         [Fact]
         public void CanMergeReceiptOptions()
         {
@@ -199,6 +417,7 @@ namespace BTCPayServer.Tests
             Assert.True(r?.Enabled);
             Assert.True(r?.ShowPayments);
             Assert.True(r?.ShowQR);
+            Assert.Null(r.PublicReceiptExpiration);
 
             r = InvoiceDataBase.ReceiptOptions.Merge(new InvoiceDataBase.ReceiptOptions(), null);
             Assert.True(r?.Enabled);
@@ -219,10 +438,57 @@ namespace BTCPayServer.Tests
             Assert.True(blob.ReceiptOptions.Enabled);
             blob = JsonConvert.DeserializeObject<StoreBlob>("{}");
             Assert.True(blob.ReceiptOptions.Enabled);
+            Assert.Null(blob.PublicInvoiceExpiration);
+            Assert.Null(blob.ReceiptOptions.PublicReceiptExpiration);
+            blob.PublicInvoiceExpiration = TimeSpan.FromDays(60);
+            blob.ReceiptOptions.PublicReceiptExpiration = TimeSpan.Zero;
+            var json = JObject.FromObject(blob);
+            Assert.Equal(60, json["PublicInvoiceExpiration"].Value<int>());
+            Assert.Equal(0, json["ReceiptOptions"]["PublicReceiptExpiration"].Value<int>());
+            blob = json.ToObject<StoreBlob>();
+            Assert.Equal(TimeSpan.FromDays(60), blob.PublicInvoiceExpiration);
+            Assert.Equal(TimeSpan.Zero, blob.ReceiptOptions.PublicReceiptExpiration);
+            r = InvoiceDataBase.ReceiptOptions.Merge(blob.ReceiptOptions, new() { PublicReceiptExpiration = TimeSpan.FromDays(7) });
+            Assert.Equal(TimeSpan.FromDays(7), r.PublicReceiptExpiration);
+            r = InvoiceDataBase.ReceiptOptions.Merge(blob.ReceiptOptions, null);
+            Assert.Equal(TimeSpan.Zero, r.PublicReceiptExpiration);
             blob = JsonConvert.DeserializeObject<StoreBlob>("{\"receiptOptions\":{\"enabled\": false}}");
             Assert.False(blob.ReceiptOptions.Enabled);
             blob = JsonConvert.DeserializeObject<StoreBlob>(JsonConvert.SerializeObject(blob));
             Assert.False(blob.ReceiptOptions.Enabled);
+        }
+
+        [Fact]
+        public async Task CanParseBip329LabelsImport()
+        {
+            var network = Network.RegTest;
+            var txId = "aecb52b892f5e12454b3ee1ad554ffe28c1cca35ffdfaa441c74a30cf7a279f0";
+            var address = new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, network).ToString();
+            var mainnetAddress = new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Network.Main).ToString();
+            var input =
+                $"{{\"type\":\"tx\",\"ref\":\"{txId.ToUpperInvariant()}\",\"label\":\" fee reimbursement \"}}\n" +
+                $"{{\"type\":\"addr\",\"ref\":\"{address}\",\"label\":\"donations\"}}\n" +
+                $"{{\"type\":\"output\",\"ref\":\"{txId}:1\",\"label\":\"change\"}}\n" +
+                "\n" +
+                $"{{\"type\":\"tx\",\"ref\":\"{txId.ToUpperInvariant()}\",\"label\":\" fee reimbursement \"}}\n" +
+                $"{{\"type\":\"addr\",\"ref\":\"{mainnetAddress}\",\"label\":\"wrong network\"}}\n" +
+                $"{{\"type\":\"xpub\",\"ref\":\"xpub-ref\",\"label\":\"unsupported type\"}}\n" +
+                $"{{\"type\":\"tx\",\"ref\":\"not-a-txid\",\"label\":\"bad ref\"}}\n" +
+                $"{{\"type\":\"tx\",\"ref\":\"{txId}\",\"label\":\"\"}}\n" +
+                $"{{\"type\":\"tx\",\"ref\":\"{txId}\"}}\n" +
+                $"{{\"type\":\"tx\",\"ref\":\"{txId}\",\"label\":{{}}}}\n" +
+                $"{{\"type\":\"tx\",\"ref\":[1],\"label\":\"array ref\"}}\n" +
+                $"{{\"type\":5,\"ref\":\"{txId}\",\"label\":\"numeric type\"}}\n" +
+                "not json\n";
+
+            var result = await Bip329Import.Parse(new StringReader(input), network);
+
+            Assert.Equal(3, result.Labels.Count);
+            // duplicate line deduped, invalid lines skipped, blank line ignored
+            Assert.Equal(9, result.SkippedLines);
+            Assert.Contains(result.Labels, l => l is { ObjectType: WalletObjectData.Types.Tx, Label: "fee reimbursement" } && l.ObjectId == txId);
+            Assert.Contains(result.Labels, l => l is { ObjectType: WalletObjectData.Types.Address, Label: "donations" } && l.ObjectId == address);
+            Assert.Contains(result.Labels, l => l is { ObjectType: WalletObjectData.Types.Utxo, Label: "change" } && l.ObjectId == OutPoint.Parse($"{txId}-1").ToString());
         }
 
         [Fact]
@@ -248,6 +514,21 @@ namespace BTCPayServer.Tests
             id1 = PaymentMethodId.Parse("XMR-MoneroLike");
             Assert.Equal(id, id1);
             Assert.Equal("XMR-CHAIN", id.ToString());
+        }
+
+        [Fact]
+        public void PaymentMethodIdHashCodeIsCaseInsensitive()
+        {
+            var uppercase = new PaymentMethodId("CUSTOM-PAYMENT");
+            var lowercase = new PaymentMethodId("custom-payment");
+            var paymentMethods = new Dictionary<PaymentMethodId, string>
+            {
+                [uppercase] = "handler"
+            };
+
+            Assert.Equal(uppercase, lowercase);
+            Assert.Equal(uppercase.GetHashCode(), lowercase.GetHashCode());
+            Assert.Equal("handler", paymentMethods[lowercase]);
         }
 
         [Fact]
@@ -333,6 +614,29 @@ namespace BTCPayServer.Tests
             Assert.False(attribute.IsValid(2));
             Assert.False(attribute.IsValid("http://"));
             Assert.False(attribute.IsValid("httpdsadsa.com"));
+            Assert.False(attribute.IsValid(" "));
+            Assert.False(attribute.IsValid("javascript:document.body.dataset.pwned=1"));
+            Assert.False(attribute.IsValid("data:text/html,<script>alert(1)</script>"));
+
+            var webUriAttribute = new UriAttribute("http", "https");
+            Assert.True(webUriAttribute.IsValid("https://example.com"));
+            Assert.False(webUriAttribute.IsValid("javascript:document.body.dataset.pwned=1"));
+            Assert.True(new UriAttribute("ftp").IsValid("ftp://example.com/file"));
+        }
+
+        [Fact]
+        public void PlanCheckoutRedirectOnlyAllowsHttpUrls()
+        {
+            var checkout = new PlanCheckoutData { Id = "checkout-id" };
+
+            checkout.SuccessRedirectUrl = "javascript:alert(1)";
+            Assert.Null(checkout.GetRedirectUrl());
+            checkout.SuccessRedirectUrl = "data:text/html,<script>alert(1)</script>";
+            Assert.Null(checkout.GetRedirectUrl());
+            checkout.SuccessRedirectUrl = "/subscriptions/success";
+            Assert.Null(checkout.GetRedirectUrl());
+            checkout.SuccessRedirectUrl = "https://example.com/success?source=test";
+            Assert.Equal("https://example.com/success?source=test&planCheckoutId=checkout-id", checkout.GetRedirectUrl());
         }
 
         [Fact]
@@ -413,6 +717,23 @@ namespace BTCPayServer.Tests
             Assert.Equal(1, items[0].Count);
             Assert.Equal(8.49m, items[0].Price);
 
+            static JObject CartItem(int count, JToken price) => new()
+            {
+                { "cart", new JArray(new JObject
+                    {
+                        { "id", "ddd" },
+                        { "price", price },
+                        { "count", count }
+                    })
+                }
+            };
+
+            Assert.False(AppService.TryParsePosCartItems(CartItem(0, 1), out items));
+            Assert.False(AppService.TryParsePosCartItems(CartItem(-1, 1), out items));
+            Assert.False(AppService.TryParsePosCartItems(CartItem(1, -1), out items));
+            Assert.False(AppService.TryParsePosCartItems(CartItem(1, new JObject { { "value", -1 } }), out items));
+            Assert.True(AppService.TryParsePosCartItems(CartItem(1, 0), out items));
+
             Assert.False(AppService.TryParsePosCartItems(new JObject()
             {
                 {"cart", new JArray()
@@ -461,6 +782,27 @@ namespace BTCPayServer.Tests
 
             Assert.Equal(new FeeRate(Money.Satoshis(3350), 350), minFeeRate);
             Assert.Equal(Money.Satoshis(1350), bump.NewTxFee);
+
+            // Truncating 17200 / 171 to 100.584 sat/vB before adding 0.1 sat/vB
+            // gives a 17-satoshi increase, but the node requires ceil(171 * 0.1) = 18.
+            replacementInfo = new ReplacementInfo
+            (
+                new MempoolEntry()
+                {
+                    BaseFee = Money.Satoshis(17200),
+                    VirtualSizeBytes = 171,
+                    DescendantFees = Money.Satoshis(17200),
+                    DescendantVirtualSizeBytes = 171,
+                    AncestorFees = Money.Satoshis(17200),
+                    AncestorVirtualSizeBytes = 171,
+                },
+                IncrementalRelayFee: new FeeRate(0.1m),
+                MinMempoolFeeRate: new FeeRate(0.1m)
+            );
+            minFeeRate = replacementInfo.CalculateNewMinFeeRate();
+            bump = replacementInfo.CalculateBumpResult(minFeeRate);
+            Assert.Equal(Money.Satoshis(18), bump.BumpTxFee);
+            Assert.Equal(Money.Satoshis(17218), bump.NewTxFee);
 
             // Check MinMempoolFee is respected
             replacementInfo = new ReplacementInfo
@@ -544,6 +886,36 @@ namespace BTCPayServer.Tests
         }
 
         [Fact]
+        public void CanRenderInvoiceUriTemplates()
+        {
+            var entity = new InvoiceEntity
+            {
+                Id = "invoice/id",
+                Metadata = new InvoiceMetadata { OrderId = "order id" },
+                Status = InvoiceStatus.Settled,
+                RedirectURLTemplate = "https://example.com/{unknown}/{orderid}/{InvoiceId}?status={STATUS}",
+                NotificationURLTemplate = "https://example.com/{invalid[}?orderId={OrderId}"
+            };
+
+            Assert.Equal("https://example.com/{unknown}/order%20id/invoice%2Fid?status=Settled", entity.RedirectURL.OriginalString);
+
+            entity.Metadata.OrderId = null;
+            Assert.Equal("https://example.com/{invalid[}?orderId=", entity.NotificationURL.OriginalString);
+        }
+
+        [Fact]
+        public void CanOnlyMarkInvoiceStatusOnce()
+        {
+            var settled = new InvoiceState(InvoiceStatus.Settled, InvoiceExceptionStatus.Marked);
+            Assert.False(settled.CanMarkComplete());
+            var invalid = new InvoiceState(InvoiceStatus.Invalid, InvoiceExceptionStatus.Marked);
+            Assert.False(invalid.CanMarkInvalid());
+            // An invoice marked invalid can still be marked settled afterwards.
+            Assert.True(invalid.CanMarkComplete());
+            Assert.True(new InvoiceState(InvoiceStatus.New, InvoiceExceptionStatus.None).CanMarkComplete());
+        }
+
+        [Fact]
         public void CanCalculateDust()
         {
             var entity = new InvoiceEntity() { Currency = "USD" };
@@ -589,6 +961,73 @@ namespace BTCPayServer.Tests
             Assert.Equal(0.0m, accounting.DueUncapped);
 
 #pragma warning restore CS0618
+        }
+
+        [Fact]
+        public void CanCalculateConfirmationRequired()
+        {
+            static InvoiceEntity Invoice(SpeedPolicy policy) => new() { SpeedPolicy = policy };
+            static BitcoinLikePaymentData Payment() => new();
+
+            Assert.Equal(1, NBXplorerListener.ConfirmationRequired(Invoice(SpeedPolicy.HighSpeed), Payment()));
+            Assert.Equal(1, NBXplorerListener.ConfirmationRequired(Invoice(SpeedPolicy.MediumSpeed), Payment()));
+            Assert.Equal(2, NBXplorerListener.ConfirmationRequired(Invoice(SpeedPolicy.LowMediumSpeed), Payment()));
+            Assert.Equal(6, NBXplorerListener.ConfirmationRequired(Invoice(SpeedPolicy.LowSpeed), Payment()));
+        }
+
+        [Fact]
+        public void LegacyHighSpeedNormalizesToMedium()
+        {
+            var store = new BTCPayServer.Data.StoreData { SpeedPolicy = SpeedPolicy.HighSpeed };
+            var invoice = new InvoiceEntity { SpeedPolicy = SpeedPolicy.HighSpeed };
+            Assert.Equal(SpeedPolicy.MediumSpeed, store.SpeedPolicy);
+            Assert.Equal(1, NBXplorerListener.ConfirmationRequired(invoice, new BitcoinLikePaymentData()));
+
+            var apiStore = JsonConvert.DeserializeObject<BTCPayServer.Client.Models.StoreData>(
+                "{\"speedPolicy\":\"HighSpeed\"}");
+            Assert.Equal(SpeedPolicy.MediumSpeed, apiStore.SpeedPolicy);
+            Assert.Contains("\"MediumSpeed\"", JsonConvert.SerializeObject(apiStore));
+
+            var apiInvoice = JsonConvert.DeserializeObject<BTCPayServer.Client.Models.InvoiceData>(
+                "{\"checkout\":{\"speedPolicy\":\"HighSpeed\"}}");
+            Assert.Equal(SpeedPolicy.MediumSpeed, apiInvoice.Checkout.SpeedPolicy);
+        }
+
+        [Fact]
+        public void CanKeepHotWalletOnConfigUpdate()
+        {
+            var network = CreateNetworkProvider(ChainName.Regtest).GetNetwork<BTCPayNetwork>("BTC");
+            var handler = new BitcoinLikePaymentHandler(BTC, null, network, null, null, null, null);
+            DerivationSchemeSettings HotWallet(string xpub) =>
+                new(network.GetDerivationSchemeParser().Parse(xpub), network) { IsHotWallet = true };
+            string NewXpub() => new ExtKey().Neuter().GetWif(network.NBitcoinNetwork).ToString();
+
+            var xpub = NewXpub();
+            var previous = JToken.FromObject(HotWallet(xpub), handler.Serializer);
+
+            var ctx = Validate(handler, new JObject { ["derivationScheme"] = xpub }, previous);
+            Assert.True(ctx.ModelState.IsValid);
+            Assert.True(handler.ParsePaymentMethodConfig(ctx.Config).IsHotWallet);
+
+            ctx = Validate(handler, JToken.FromObject(xpub), previous);
+            Assert.True(ctx.ModelState.IsValid);
+            Assert.True(handler.ParsePaymentMethodConfig(ctx.Config).IsHotWallet);
+
+            // Pointing at another wallet gives no reason to believe we hold its keys
+            ctx = Validate(handler, new JObject { ["derivationScheme"] = NewXpub() }, previous);
+            Assert.True(ctx.ModelState.IsValid);
+            Assert.False(handler.ParsePaymentMethodConfig(ctx.Config).IsHotWallet);
+
+            var watchOnly = JToken.FromObject(new DerivationSchemeSettings(network.GetDerivationSchemeParser().Parse(xpub), network), handler.Serializer);
+            ctx = Validate(handler, JToken.FromObject(HotWallet(xpub), handler.Serializer), watchOnly);
+            Assert.False(ctx.ModelState.IsValid);
+        }
+
+        private static PaymentMethodConfigValidationContext Validate(BitcoinLikePaymentHandler handler, JToken config, JToken previousConfig)
+        {
+            var ctx = new PaymentMethodConfigValidationContext(null, new ModelStateDictionary(), config, null, previousConfig, null);
+            handler.ValidatePaymentMethodConfig(ctx).GetAwaiter().GetResult();
+            return ctx;
         }
 
         [Fact]
@@ -761,27 +1200,6 @@ namespace BTCPayServer.Tests
         }
 
         [Fact]
-        public void DeterministicUTXOSorter()
-        {
-            UTXO CreateRandomUTXO()
-            {
-                return new UTXO() { Outpoint = new OutPoint(RandomUtils.GetUInt256(), RandomUtils.GetUInt32() % 0xff) };
-            }
-            var comparer = Payments.PayJoin.PayJoinEndpointController.UTXODeterministicComparer.Instance;
-            var utxos = Enumerable.Range(0, 100).Select(_ => CreateRandomUTXO()).ToArray();
-            Array.Sort(utxos, comparer);
-            var utxo53 = utxos[53];
-            Array.Sort(utxos, comparer);
-            Assert.Equal(utxo53, utxos[53]);
-            var utxo54 = utxos[54];
-            var utxo52 = utxos[52];
-            utxos = utxos.Where((_, i) => i != 53).ToArray();
-            Array.Sort(utxos, comparer);
-            Assert.Equal(utxo52, utxos[52]);
-            Assert.Equal(utxo54, utxos[53]);
-        }
-
-        [Fact]
         public void ResourceTrackerTest()
         {
             var tracker = new ResourceTracker<string>();
@@ -885,7 +1303,8 @@ namespace BTCPayServer.Tests
             DisplayFormatter displayFormatter = new(GetCurrencyNameTable());
             foreach (var test in new[]
             {
-                (0.0005m, "0.0005 USD", "USD"), (0.001m, "0.001 USD", "USD"), (0.01m, "0.01 USD", "USD"),
+                (0.0005m, "0.0005 USD", "USD"), (-0.0005m, "-0.0005 USD", "USD"),
+                (0.001m, "0.001 USD", "USD"), (0.01m, "0.01 USD", "USD"),
                 (0.1m, "0.10 USD", "USD"), (0.1m, "0,10 EUR", "EUR"), (1000m, "1,000 JPY", "JPY"),
                 (1000.0001m, "1,000.00 INR", "INR"),
                 (0.0m, "0.00 USD", "USD"), (1m, "1 COP", "COP"), (1m, "1 ARS", "ARS")
@@ -895,6 +1314,9 @@ namespace BTCPayServer.Tests
                 actual = actual.Replace("￥", "¥"); // Hack so JPY test pass on linux as well
                 Assert.Equal(test.Item2, actual);
             }
+            // Negative amounts keep the same significant digits as positive ones
+            Assert.Equal(-0.0005m, (-0.0005m).RoundToSignificant(2));
+            Assert.Equal(-1000.00m, (-1000.0001m).RoundToSignificant(2));
             Assert.Equal(0, GetCurrencyNameTable().GetNumberFormatInfo("ARS").CurrencyDecimalDigits);
             Assert.Equal(0, GetCurrencyNameTable().GetNumberFormatInfo("COP").CurrencyDecimalDigits);
         }
@@ -964,6 +1386,15 @@ namespace BTCPayServer.Tests
             var networkProvider = CreateNetworkProvider(ChainName.Regtest);
             var parser = new DerivationSchemeParser(networkProvider.BTC);
             var scheme = parser.ParseOD(policy);
+            var exported = parser.GetOutputDescriptor(scheme);
+            Assert.NotNull(exported);
+            Assert.Contains("/**", exported);
+            Assert.Equal(8, exported.Split('#')[1].Length);
+            var exportedScript = Miniscript.Parse(exported, new MiniscriptParsingSettings(networkProvider.BTC.NBitcoinNetwork)
+            {
+                Dialect = MiniscriptDialect.BIP388,
+                AllowedParameters = ParameterTypeFlags.None
+            });
             var script = Miniscript.Parse(policy, new MiniscriptParsingSettings(networkProvider.BTC.NBitcoinNetwork)
             {
                 Dialect = MiniscriptDialect.BIP388,
@@ -978,7 +1409,108 @@ namespace BTCPayServer.Tests
                 Assert.Equal(expectedScripts.RedeemScript, actual.Redeem);
                 if (i == 0)
                     Assert.Equal(expectedAddress, expectedScripts.ScriptPubKey.GetDestinationAddress(networkProvider.BTC.NBitcoinNetwork)!.ToString());
+                foreach (var (feature, intent) in new[]
+                         {
+                             (DerivationFeature.Deposit, AddressIntent.Deposit),
+                             (DerivationFeature.Change, AddressIntent.Change)
+                         })
+                {
+                    var exportedScripts = exportedScript.Derive(intent, i).Miniscript.ToScripts();
+                    var original = scheme.AccountDerivation.GetLineFor(feature).Derive((uint)i);
+                    Assert.Equal(original.ScriptPubKey, exportedScripts.ScriptPubKey);
+                    Assert.Equal(original.Redeem, exportedScripts.RedeemScript);
+                }
             }
+        }
+
+        [Fact]
+        public void DescriptorExportPreservesPolicyBackedWallets()
+        {
+            var network = CreateNetworkProvider().BTC;
+            var parser = network.GetDerivationSchemeParser();
+            var key = new ExtKey().Neuter().GetWif(network.NBitcoinNetwork);
+            var policy = $"wsh(and_v(v:pk([aaaaaaaa/84h/1h/0h]{key}/**),older(144)))";
+            var settings = parser.ParseOD(policy);
+            Assert.IsType<PolicyDerivationStrategy>(settings.AccountDerivation);
+            var expected = settings.AccountDerivation.ToString();
+            Assert.Equal(expected, parser.GetOutputDescriptor(settings));
+            // Saved metadata must not rewrite the origins embedded in the policy.
+            settings.AccountKeySettings[0].RootFingerprint = HDFingerprint.Parse("12345678");
+            settings.AccountKeySettings[0].AccountKeyPath = new KeyPath("48'/1'/7'");
+            Assert.Equal(expected, parser.GetOutputDescriptor(settings));
+        }
+
+        [Fact]
+        public void DescriptorExportRequiresCompleteMatchingOrigins()
+        {
+            var network = CreateNetworkProvider().BTC;
+            var parser = network.GetDerivationSchemeParser();
+            var key = new ExtKey().Neuter();
+            var settings = new DerivationSchemeSettings(
+                network.NBXplorerNetwork.DerivationStrategyFactory.CreateDirectDerivationStrategy(key), network);
+            Assert.Null(parser.GetOutputDescriptor(settings));
+            settings.AccountKeySettings[0].RootFingerprint = HDFingerprint.Parse("12345678");
+            Assert.Null(parser.GetOutputDescriptor(settings));
+            settings.AccountKeySettings[0].AccountKeyPath = KeyPath.Empty;
+            Assert.NotNull(parser.GetOutputDescriptor(settings));
+            settings.AccountKeySettings[0].RootFingerprint = null;
+            Assert.Null(parser.GetOutputDescriptor(settings));
+            settings.AccountKeySettings[0].RootFingerprint = HDFingerprint.Parse("12345678");
+            settings.AccountKeySettings[0].AccountKey = new ExtKey().Neuter().GetWif(network.NBitcoinNetwork);
+            Assert.Null(parser.GetOutputDescriptor(settings));
+        }
+
+        [Theory]
+        [InlineData("LTC", true)]
+        [InlineData("DOGE", true)]
+        [InlineData("LBTC", false)]
+        public void DescriptorExportChecksNetworkAndOptions(string cryptoCode, bool supported)
+        {
+            var network = CreateNetworkProvider().GetNetwork<BTCPayNetwork>(cryptoCode);
+            var factory = network.NBXplorerNetwork.DerivationStrategyFactory;
+            var key = new ExtKey().Neuter();
+            var settings = new DerivationSchemeSettings(factory.CreateDirectDerivationStrategy(key, new()
+            {
+                ScriptPubKeyType = ScriptPubKeyType.Legacy
+            }), network);
+            settings.AccountKeySettings[0].RootFingerprint = HDFingerprint.Parse("12345678");
+            settings.AccountKeySettings[0].AccountKeyPath = new KeyPath("44'/1'/0'");
+            var parser = network.GetDerivationSchemeParser();
+            var exported = parser.GetOutputDescriptor(settings);
+            Assert.Equal(supported, exported != null);
+            if (supported)
+            {
+                var imported = parser.ParseOD(exported);
+                Assert.Equal(settings.AccountDerivation.GetLineFor(DerivationFeature.Deposit).Derive(3).ScriptPubKey,
+                    imported.AccountDerivation.GetLineFor(DerivationFeature.Deposit).Derive(3).ScriptPubKey);
+            }
+            settings.AccountDerivation = factory.CreateDirectDerivationStrategy(key, new()
+            {
+                ScriptPubKeyType = ScriptPubKeyType.Legacy,
+                AdditionalOptions = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
+                    new Dictionary<string, string> { ["unknown"] = null })
+            });
+            Assert.Null(parser.GetOutputDescriptor(settings));
+        }
+
+        [Fact]
+        public void DescriptorExportMatchesMultisigOriginsByKey()
+        {
+            var network = CreateNetworkProvider().BTC;
+            var parser = network.GetDerivationSchemeParser();
+            var key1 = new ExtKey().Neuter().GetWif(network.NBitcoinNetwork);
+            var key2 = new ExtKey().Neuter().GetWif(network.NBitcoinNetwork);
+            var settings = parser.ParseOD($"wsh(multi(2,[aaaaaaaa/48h/1h/0h]{key1}/**,[bbbbbbbb/48h/1h/1h]{key2}/**))");
+            var expected = parser.GetOutputDescriptor(settings);
+            Array.Reverse(settings.AccountKeySettings);
+            Assert.Equal(expected, parser.GetOutputDescriptor(settings));
+            settings.AccountKeySettings[0].AccountKeyPath = null;
+            Assert.Null(parser.GetOutputDescriptor(settings));
+
+            // The same xpub with conflicting saved origins is ambiguous.
+            settings.AccountKeySettings[0].AccountKey = key1;
+            settings.AccountKeySettings[0].AccountKeyPath = KeyPath.Empty;
+            Assert.Null(parser.GetOutputDescriptor(settings));
         }
 
         [Fact]
@@ -1163,6 +1695,27 @@ bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
 
             Assert.Equal("BSMS", nunchuk.Source);
             Assert.Null(error);
+
+            var bsmsParser = new BSMSWalletFileParser();
+            Assert.False(bsmsParser.TryParse(mainnet, """
+                BSMS 1.0
+                invalid descriptor
+                /0/*
+                invalid address
+                """, out var invalidBsms));
+            Assert.Null(invalidBsms);
+            Assert.False(bsmsParser.TryParse(mainnet, """
+                BSMS 1.0
+                invalid descriptor
+                /0/*
+                bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
+                """, out invalidBsms));
+            Assert.Null(invalidBsms);
+            var mismatchedAddress = new Key().PubKey.WitHash.GetAddress(Network.Main).ToString();
+            Assert.False(bsmsParser.TryParse(mainnet,
+                bsms.Replace("bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku", mismatchedAddress),
+                out invalidBsms));
+            Assert.Null(invalidBsms);
 
 
             // Failure case
@@ -1430,19 +1983,18 @@ bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
         [Fact]
         public void CanParseFilter()
         {
+            var utc = TimeZoneInfo.Utc;
             var storeId = "6DehZnc9S7qC6TUTNWuzJ1pFsHTHvES6An21r3MjvLey";
             var filter = "storeid:abc, status:abed, blabhbalh ";
             var search = new SearchString(filter);
-            Assert.Equal("storeid:abc, status:abed, blabhbalh", search.ToString());
+            Assert.Equal("storeid:abc,status:abed,blabhbalh", search.ToString());
             Assert.Equal("blabhbalh", search.TextSearch);
             Assert.Single(search.Filters["storeid"], "abc");
             Assert.Single(search.Filters["status"], "abed");
 
             filter = "status:abed, status:abed2";
             search = new SearchString(filter);
-            Assert.Null(search.TextSearch);
-            Assert.Null(search.TextFilters);
-            Assert.Equal("status:abed, status:abed2", search.ToString());
+            Assert.Equal("status:abed,status:abed2", search.ToString());
             Assert.Throws<KeyNotFoundException>(() => search.Filters["test"]);
             Assert.Equal(2, search.Filters["status"].Count);
             Assert.Equal("abed", search.Filters["status"].First());
@@ -1452,23 +2004,23 @@ bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
             search = new SearchString(filter);
             Assert.Equal("2019-04-25 01:00 AM", search.Filters["startdate"].First());
             Assert.Equal("hekki", search.TextSearch);
-            Assert.Equal("orderid:MYORDERID,orderid:MYORDERID_2", search.TextFilters);
-            Assert.Equal("orderid:MYORDERID,orderid:MYORDERID_2,hekki", search.TextCombined);
-            Assert.Equal("startdate:2019-04-25 01:00 AM", search.WithoutSearchText());
-            Assert.Equal(filter, search.ToString());
+            Assert.Equal("orderid:MYORDERID,orderid:MYORDERID_2,hekki", search.ToString(SearchStringFormat.ExceptUIFilters));
+            Assert.Equal("startdate:2019-04-25 01:00 AM", search.ToString(SearchStringFormat.OnlyUIFilters));
+            Assert.Equal("startdate:2019-04-25 01:00 AM,orderid:MYORDERID,orderid:MYORDERID_2,hekki", search.ToString());
 
             filter = "label:test,nolabel:true,direction:in, hekki";
             search = new SearchString(filter);
+            search.UIFilterTypes.Add("label");
+            search.UIFilterTypes.Add("nolabel");
+            search.UIFilterTypes.Add("direction");
             Assert.Equal("hekki", search.TextSearch);
-            Assert.Null(search.TextFilters);
-            Assert.Equal("hekki", search.TextCombined);
-            Assert.Equal("label:test,nolabel:true,direction:in", search.WithoutSearchText());
+            Assert.Equal("hekki", search.ToString(SearchStringFormat.ExceptUIFilters));
             Assert.Single(search.Filters["label"], "test");
             Assert.Single(search.Filters["direction"], "in");
             Assert.True(search.GetFilterBool("nolabel"));
 
             // modify search
-            filter = $"status:settled,exceptionstatus:paidLate,unusual:true, fulltext searchterm, storeid:{storeId},startdate:2019-04-25 01:00:00";
+            filter = $"status:settled,exceptionstatus:paidLate,unusual:true,storeid:{storeId},startdate:2019-04-25 01:00:00,fulltext searchterm";
             search = new SearchString(filter);
             Assert.Equal(filter, search.ToString());
             Assert.Equal("fulltext searchterm", search.TextSearch);
@@ -1478,51 +2030,116 @@ bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
             Assert.Single(search.Filters["unusual"], "true");
 
             // toggle off bool with same value
-            var modified = new SearchString(search.Toggle("unusual", "true"));
-            Assert.Null(modified.GetFilterBool("unusual"));
+            search.SetFilter("unusual", "true", true);
+            Assert.Null(search.GetFilterBool("unusual"));
 
             // add to array
-            modified = new SearchString(modified.Toggle("status", "processing"));
-            var statusArray = modified.GetFilterArray("status");
+            search.SetFilter("status", "processing", toggle: true, multi: true);
+            var statusArray = search.GetFilterArray("status");
             Assert.Equal(2, statusArray.Length);
-            Assert.Contains("processing", statusArray);
             Assert.Contains("settled", statusArray);
+            Assert.Contains("processing", statusArray);
+            search.SetFilter("status", "processing");
+            statusArray = search.GetFilterArray("status");
+            Assert.Single(statusArray);
+            Assert.Contains("processing", statusArray);
+            search.SetFilter("status", "settled", toggle: true, multi: false);
+            statusArray = search.GetFilterArray("status");
+            Assert.Single(statusArray);
+            Assert.Contains("settled", statusArray);
+            search.SetFilter("status", "processing", multi: true);
+            statusArray = search.GetFilterArray("status");
+            Assert.Equal(2, statusArray.Length);
 
             // toggle off array with same value
-            modified = new SearchString(modified.Toggle("status", "settled"));
-            statusArray = modified.GetFilterArray("status");
+            search.SetFilter("status", "settled", true, true);
+            statusArray = search.GetFilterArray("status");
             Assert.Single(statusArray, "processing");
 
             // toggle off array with null value
-            modified = new SearchString(modified.Toggle("status", null));
-            Assert.Null(modified.GetFilterArray("status"));
+            search.SetFilter("status", null);
+            Assert.Null(search.GetFilterArray("status"));
 
             // toggle off date with null value
-            modified = new SearchString(modified.Toggle("startdate", "-7d"));
-            Assert.Single(modified.GetFilterArray("startdate"), "-7d");
-            modified = new SearchString(modified.Toggle("startdate", null));
-            Assert.Null(modified.GetFilterArray("startdate"));
+            search.SetFilter("startdate", "last30d");
+            Assert.Single(search.GetFilterArray("startdate"), "last30d");
+            search.SetFilter("startdate", null);
+            Assert.Null(search.GetFilterArray("startdate"));
 
             // toggle off date with same value
-            modified = new SearchString(modified.Toggle("enddate", "-7d"));
-            Assert.Single(modified.GetFilterArray("enddate"), "-7d");
-            modified = new SearchString(modified.Toggle("enddate", "-7d"));
-            Assert.Null(modified.GetFilterArray("enddate"));
+            search.SetFilter("enddate", "lastmonth");
+            Assert.Single(search.GetFilterArray("enddate"), "lastmonth");
+            search.SetFilter("enddate", "lastmonth", true);
+            Assert.Null(search.GetFilterArray("enddate"));
 
-            search = new SearchString("7,startdate:-7d");
-            Assert.Equal("startdate:-7d", search.WithoutSearchText());
+            search = new SearchString("7,daterange:thismonth");
+            Assert.Equal("daterange:thismonth", search.ToString(SearchStringFormat.OnlyUIFilters));
+
+            var now = DateTime.UtcNow;
+            var dateRange = search.GetDateRange(utc);
+            Assert.Equal(new DateTimeOffset(now.Year, now.Month, 1, 0, 0, 0, TimeSpan.Zero), dateRange.StartDate);
+            Assert.InRange(dateRange.EndDate!.Value, new DateTimeOffset(now, TimeSpan.Zero), DateTimeOffset.UtcNow);
+
+            var nowUTC = DateTimeOffset.UtcNow;
+            var nowLocal = nowUTC.ToLocalTime();
+            var tokyo = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tokyo");
+            var nowTokyo = DateTimeOffset.UtcNow + tokyo.GetUtcOffset(nowUTC);
+            var s1 = new SearchString($"startdate:{nowUTC:O}");
+            var s2 = new SearchString($"startdate:{nowLocal:O}");
+            var s3 = new SearchString($"startdate:{nowUTC}");
+            var s4 = new SearchString($"startdate:{Regex.Replace(nowTokyo.ToString(), @"\+.*", "")},timezone={tokyo.Id}");
+            var s5 = new SearchString($"startdate:{nowUTC:u}");
+
+            void AssertEqual(SearchString a, SearchString b)
+            {
+                var d1 = a.GetFilterDate("startdate", utc)!.Value;
+                var d2 = b.GetFilterDate("startdate", utc)!.Value;
+                Assert.True((d1 - d2).TotalSeconds < 2);
+            }
+
+            AssertEqual(s1, s2);
+            AssertEqual(s1, s3);
+            AssertEqual(s1, s4);
+            AssertEqual(s1, s5);
+        }
+
+        [Fact]
+        public void CanParseFilterDateWithTimeZone()
+        {
+            var utc = TimeZoneInfo.Utc;
+            var search = new SearchString("startdate:2026-01-15 10:00:00");
+
+            void AssertEqual(DateTimeOffset a, DateTimeOffset? b)
+            {
+                Assert.NotNull(b);
+                Assert.Equal(a, b);
+                Assert.Equal(a.Offset, b.Value.Offset);
+            }
+
+            AssertEqual(
+                new DateTimeOffset(2026, 1, 15, 10, 0, 0, TimeSpan.Zero),
+                search.GetFilterDate("startdate", utc));
+
+            var paris = TimeZoneInfo.FindSystemTimeZoneById("Europe/Paris");
+            search = new SearchString("startdate:2026-01-15 10:00:00");
+            AssertEqual(
+                new DateTimeOffset(2026, 1, 15, 9, 0, 0, TimeSpan.Zero),
+                search.GetFilterDate("startdate", paris));
+
+            var tokyo = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tokyo");
+            search = new SearchString("startdate:2026-06-30 17:00:00");
+            AssertEqual(
+                new DateTimeOffset(2026, 6, 30, 8, 0, 0, TimeSpan.Zero),
+                search.GetFilterDate("startdate", tokyo));
         }
 
         [Fact]
         public void BuildWalletTransactionsFilterSeparatesTextAndStructuredTerms()
         {
-            var result = UIWalletsController.BuildWalletTransactionsFilter(
+            var result = BuildWalletTransactionsFilter(
                 "direction:out,label:primary-label,nolabel:true,startdate:2026-03-01T12:34:56",
-                "abc123tx",
-                "secondary-label",
-                120);
+                "abc123tx");
 
-            Assert.Equal("abc123tx", result.SearchInputText);
             Assert.Equal("abc123tx", result.SearchText);
             Assert.Equal("abc123tx", result.TextSearch);
 
@@ -1533,55 +2150,47 @@ bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
             Assert.Contains("startdate:2026-03-01T12:34:56", structuredSearchTerm);
             Assert.DoesNotContain("abc123tx", structuredSearchTerm);
 
-            Assert.Equal(["primary-label", "secondary-label"], result.LabelFilters);
+            Assert.Equal(["primary-label"], result.LabelFilters);
             Assert.True(result.IncludeNoLabel);
             Assert.False(result.Positive);
             Assert.NotNull(result.StartDate);
             Assert.True(result.HasLabelFilter);
             Assert.True(result.HasFilters);
 
-            result = UIWalletsController.BuildWalletTransactionsFilter(null, "abc", null, 120);
+            result = BuildWalletTransactionsFilter(null, "abc");
 
             Assert.Equal(string.Empty, result.SearchTerm);
             Assert.Equal("abc", result.SearchText);
-            Assert.Equal("abc", result.SearchInputText);
             Assert.Equal("abc", result.TextSearch);
             Assert.False(result.HasLabelFilter);
             Assert.True(result.HasFilters);
 
-            result = UIWalletsController.BuildWalletTransactionsFilter("foo:bar", null, null, 120);
+            result = BuildWalletTransactionsFilter("foo:bar", null);
 
             Assert.Equal(string.Empty, result.SearchTerm);
             Assert.Equal(string.Empty, result.SearchText);
-            Assert.Equal(string.Empty, result.SearchInputText);
             Assert.Equal(string.Empty, result.TextSearch);
             Assert.False(result.HasLabelFilter);
             Assert.False(result.HasFilters);
 
-            result = UIWalletsController.BuildWalletTransactionsFilter(string.Empty, null, null, 120);
+            result = BuildWalletTransactionsFilter(string.Empty, null);
 
             Assert.Equal(string.Empty, result.SearchTerm);
             Assert.Equal(string.Empty, result.SearchText);
-            Assert.Equal(string.Empty, result.SearchInputText);
             Assert.Equal(string.Empty, result.TextSearch);
             Assert.False(result.HasLabelFilter);
             Assert.False(result.HasFilters);
         }
 
-        [Fact]
-        public void CanParseFingerprint()
+        internal static UIWalletsController.WalletTransactionsFilter BuildWalletTransactionsFilter(string searchText, string searchTerm)
         {
-            Assert.True(SSH.SSHFingerprint.TryParse("4e343c6fc6cfbf9339c02d06a151e1dd", out var unused));
-            Assert.Equal("4e:34:3c:6f:c6:cf:bf:93:39:c0:2d:06:a1:51:e1:dd", unused.ToString());
-            Assert.True(SSH.SSHFingerprint.TryParse("4e:34:3c:6f:c6:cf:bf:93:39:c0:2d:06:a1:51:e1:dd", out unused));
-            Assert.True(SSH.SSHFingerprint.TryParse("SHA256:Wl7CdRgT4u5T7yPMsxSrlFP+HIJJWwidGkzphJ8di5w", out unused));
-            Assert.True(SSH.SSHFingerprint.TryParse("SHA256:Wl7CdRgT4u5T7yPMsxSrlFP+HIJJWwidGkzphJ8di5w=", out unused));
-            Assert.True(SSH.SSHFingerprint.TryParse("Wl7CdRgT4u5T7yPMsxSrlFP+HIJJWwidGkzphJ8di5w=", out unused));
-            Assert.Equal("SHA256:Wl7CdRgT4u5T7yPMsxSrlFP+HIJJWwidGkzphJ8di5w", unused.ToString());
-
-            Assert.True(SSH.SSHFingerprint.TryParse("Wl7CdRgT4u5T7yPMsxSrlFP+HIJJWwidGkzphJ8di5w=", out var f1));
-            Assert.True(SSH.SSHFingerprint.TryParse("SHA256:Wl7CdRgT4u5T7yPMsxSrlFP+HIJJWwidGkzphJ8di5w", out var f2));
-            Assert.Equal(f1.ToString(), f2.ToString());
+            var list = new ListTransactionsViewModel()
+            {
+                SearchText = searchText,
+                SearchTerm = searchTerm,
+            };
+            var search = list.GetSearch();
+            return UIWalletsController.BuildWalletTransactionsFilter(search);
         }
 
         [Fact]
@@ -1888,11 +2497,24 @@ bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
         }
 
         [Fact]
-        public void KitchenSinkTest()
+        public async Task CoinDCXSplitsMarketsOnTheQuoteCurrency()
         {
-            var b = JsonConvert.DeserializeObject<PullPaymentBlob>("{}");
-            Assert.Equal(TimeSpan.FromDays(30.0), b.BOLT11Expiration);
-            JsonConvert.SerializeObject(b);
+            var ticker = new JArray(
+                new JObject { ["market"] = "BTCINR", ["bid"] = "9000000", ["ask"] = "9100000" },
+                new JObject { ["market"] = "USDTINR", ["bid"] = "88.1", ["ask"] = "88.3" },
+                new JObject { ["market"] = "USDCINR", ["bid"] = "87.9", ["ask"] = "88.2" },
+                new JObject { ["market"] = "MATICINR", ["bid"] = "20.1", ["ask"] = "20.2" },
+                new JObject { ["market"] = "ETHUSDT", ["bid"] = "3000", ["ask"] = "3001" },
+                new JObject { ["market"] = "XRPBTC", ["bid"] = "0.00002", ["ask"] = "0.000021" });
+            using var httpClient = new HttpClient(new TestHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(ticker.ToString(), Encoding.UTF8, "application/json")
+            }));
+            var rates = await new CoinDCXRateProvider(httpClient).GetRatesAsync(default);
+            var pairs = rates.Select(r => r.CurrencyPair.ToString()).ToArray();
+
+            Assert.Equal(new[] { "BTC_INR", "USDT_INR", "USDC_INR", "MATIC_INR", "ETH_USDT", "XRP_BTC" }, pairs);
+            Assert.Equal(88.1m, rates.Single(r => r.CurrencyPair == new CurrencyPair("USDT", "INR")).BidAsk.Bid);
         }
 
         [Fact]
@@ -1936,7 +2558,7 @@ bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
             {
                 Assert.Equal(test.Expected, rules.GetRuleFor(CurrencyPair.Parse(test.Pair)).ToString());
             }
-            rules.Spread = 0.2m;
+            rules = rules.ChangeSpread(0.2m);
             Assert.Equal("(bitpay(DOGE_BTC) * kraken(BTC_USD) * 1.1) * (0.8, 1.2)", rules.GetRuleFor(CurrencyPair.Parse("DOGE_USD")).ToString());
             ////////////////
 
@@ -2005,7 +2627,7 @@ bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
             builder.AppendLine("BTC_USD = -3 + coinbase(BTC_CAD) + 50 - 5");
             builder.AppendLine("DOGE_BTC = 2000");
             Assert.True(RateRules.TryParse(builder.ToString(), out rules));
-            rules.Spread = 0.1m;
+            rules = rules.ChangeSpread(0.1m);
 
             rule2 = rules.GetRuleFor(CurrencyPair.Parse("DOGE_USD"));
             Assert.Equal("(2000 * (-3 + coinbase(BTC_CAD) + 50 - 5)) * (0.9, 1.1)", rule2.ToString());
@@ -2408,172 +3030,38 @@ bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
             Assert.Null(metadata.PosData);
         }
 
-        class CanOldMigrateInvoicesBlobVector
-        {
-            public string Type { get; set; }
-            public JObject Input { get; set; }
-            public JObject Expected { get; set; }
-            public bool SkipRountripTest { get; set; }
-            public Dictionary<string, string> ExpectedProperties { get; set; }
-        }
         [Fact]
-        public void CanOldMigrateInvoicesBlob()
+        public void CanSafelyRoundTripJsonBlobs()
         {
-            Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
-            Thread.CurrentThread.CurrentUICulture = CultureInfo.InvariantCulture;
-            int i = 0;
-            var vectors = JsonConvert.DeserializeObject<CanOldMigrateInvoicesBlobVector[]>(File.ReadAllText(TestUtils.GetTestDataFullPath("InvoiceMigrationTestVectors.json")));
-            foreach (var v in vectors)
+            JObject Nested(int levels) => levels == 1 ? new JObject() : new JObject { ["a"] = Nested(levels - 1) };
+
+            const string date = "/Date(99999999999999999)/";
+            var entity = new InvoiceEntity
             {
-                TestLogs.LogInformation("Test " + i++);
-                object obj = null;
-                if (v.Type == "invoice")
-                {
-                    Data.InvoiceData data = new Data.InvoiceData();
-                    obj = data;
-                    data.Blob2 = v.Input.ToString();
-                    data.TryMigrate();
-                    var actual = JObject.Parse(data.Blob2);
-                    AssertSameJson(v.Expected, actual);
-                    if (!v.SkipRountripTest)
-                    {
-                        // Check that we get the same as when setting blob again
-                        var entity = data.GetBlob();
-                        entity.AdditionalData?.Clear();
-                        entity.SetPaymentPrompts(entity.GetPaymentPrompts()); // Cleanup
-                        data.SetBlob(entity);
-                        actual = JObject.Parse(data.Blob2);
-                        AssertSameJson(v.Expected, actual);
-                    }
-                }
-                else if (v.Type == "payment")
-                {
-                    Data.PaymentData data = new Data.PaymentData();
-                    //data.
-                    obj = data;
-                    data.Blob2 = v.Input.ToString();
-                    data.TryMigrate();
-                    var actual = JObject.Parse(data.Blob2);
-                    AssertSameJson(v.Expected, actual);
-                    if (!v.SkipRountripTest)
-                    {
-                        // Check that we get the same as when setting blob again
-                        var entity = data.GetBlob();
-                        data.SetBlob(entity);
-                        actual = JObject.Parse(data.Blob2);
-                        AssertSameJson(v.Expected, actual);
-                    }
-                }
-                else
-                {
-                    Assert.Fail("Unknown vector type");
-                }
-                if (v.ExpectedProperties is not null)
-                {
-                    foreach (var kv in v.ExpectedProperties)
-                    {
-                        if (kv.Key == "CreatedInMs")
-                        {
-                            var actual = PaymentData.DateTimeToMilliUnixTime(((DateTimeOffset)obj.GetType().GetProperty("Created").GetValue(obj)).UtcDateTime);
-                            Assert.Equal(long.Parse(kv.Value), actual);
-                        }
-                        else
-                        {
-                            var actual = obj.GetType().GetProperty(kv.Key).GetValue(obj);
-                            Assert.Equal(kv.Value, actual?.ToString());
-                        }
-                    }
-                }
-            }
-        }
-
-        private void AssertSameJson(JToken expected, JToken actual, List<string> path = null)
-        {
-            var ok = JToken.DeepEquals(expected, actual);
-            if (ok)
-                return;
-            var e = NormalizeJsonString((JObject)expected);
-            var a = NormalizeJsonString((JObject)actual);
-            Assert.Equal(e, a);
-        }
-        public static string NormalizeJsonString(JObject parsedObject)
-        {
-            var normalizedObject = SortPropertiesAlphabetically(parsedObject);
-            return JsonConvert.SerializeObject(normalizedObject);
-        }
-
-        private static JObject SortPropertiesAlphabetically(JObject original)
-        {
-            var result = new JObject();
-
-            foreach (var property in original.Properties().ToList().OrderBy(p => p.Name))
-            {
-                var value = property.Value as JObject;
-
-                if (value != null)
-                {
-                    value = SortPropertiesAlphabetically(value);
-                    result.Add(property.Name, value);
-                }
-                else
-                {
-                    result.Add(property.Name, property.Value);
-                }
-            }
-
-            return result;
-        }
-
-        [Fact]
-        public void CanParseInvoiceEntityDerivationStrategies()
-        {
-            var serializer = BlobSerializer.CreateSerializer(new NBXplorer.NBXplorerNetworkProvider(ChainName.Regtest).GetBTC()).Serializer;
-            // We have 3 ways of serializing the derivation strategies:
-            // through "derivationStrategy", through "derivationStrategies" as a string, through "derivationStrategies" as JObject
-            // Let's check that InvoiceEntity is similar in all cases.
-            var legacy = new JObject()
-            {
-                ["derivationStrategy"] = "tpubDDLQZ1WMdy5YJAJWmRNoTJ3uQkavEPXCXnmD4eAuo9BKbzFUBbJmVHys5M3ku4Qw1C165wGpVWH55gZpHjdsCyntwNzhmCAzGejSL6rzbyf-[p2sh]"
+                Currency = "USD",
+                Metadata = new InvoiceMetadata { OrderId = date, PosData = Nested(62) }
             };
-            var scheme = DerivationSchemeSettings.Parse("tpubDDLQZ1WMdy5YJAJWmRNoTJ3uQkavEPXCXnmD4eAuo9BKbzFUBbJmVHys5M3ku4Qw1C165wGpVWH55gZpHjdsCyntwNzhmCAzGejSL6rzbyf-[p2sh]", CreateNetworkProvider(ChainName.Regtest).BTC);
-            Assert.True(scheme.AccountDerivation is P2SHDerivationStrategy);
-            scheme.Source = "ManualDerivationScheme";
-            scheme.AccountOriginal = "tpubDDLQZ1WMdy5YJAJWmRNoTJ3uQkavEPXCXnmD4eAuo9BKbzFUBbJmVHys5M3ku4Qw1C165wGpVWH55gZpHjdsCyntwNzhmCAzGejSL6rzbyf-[p2sh]";
-            var legacy2 = new JObject()
-            {
-                ["derivationStrategies"] = new JObject()
-                {
-                    ["BTC"] = JToken.FromObject(scheme, serializer)
-                }
-            };
+            var data = new Data.InvoiceData { Status = "New" };
 
-            var newformat = new JObject()
-            {
-                ["derivationStrategies"] = new JObject()
-                {
-                    ["BTC"] = JToken.FromObject(scheme, serializer)
-                }
-            };
+            data.SetBlob(entity);
 
-            //new BTCPayNetworkProvider(ChainName.Regtest)
-            var formats = new[] { legacy, legacy2, newformat }
-            .Select(o =>
+            Assert.Equal(date, data.GetBlob().Metadata.OrderId);
+            var row = JsonParser.ParseObject($"{{\"Id\":\"a\",\"Blob2\":{data.Blob2}}}", 128);
+            Assert.Equal(data.Blob2, row["Blob2"]!.ToString(Formatting.None));
+
+            entity.Metadata.PosData = Nested(63);
+            Assert.Throws<JsonReaderException>(() => data.SetBlob(entity));
+
+            var payment = new Data.PaymentData
             {
-                o.Add("currency", "USD");
-                o.Add("price", "0.0");
-                o.Add("cryptoData", new JObject()
-                {
-                    ["BTC"] = new JObject()
-                });
-                var data = new Data.InvoiceData();
-                data.Blob2 = o.ToString();
-                data.TryMigrate();
-                var migrated = JObject.Parse(data.Blob2);
-                return migrated["prompts"]["BTC-CHAIN"]["details"]["accountDerivation"].Value<string>();
-            })
-            .ToHashSet();
-            var v = Assert.Single(formats);
-            Assert.NotNull(v);
+                Id = "a",
+                Status = PaymentStatus.Settled,
+                Currency = "BTC",
+                Amount = 1.0m,
+                Created = DateTimeOffset.UtcNow
+            };
+            payment.SetBlob(PaymentMethodId.Parse("BTC-LN"), new PaymentBlob { Destination = date });
+            Assert.Equal(date, payment.GetBlob().Destination);
         }
 
         [Fact]
@@ -2584,115 +3072,6 @@ bc1qfzu57kgu5jthl934f9xrdzzx8mmemx7gn07tf0grnvz504j6kzusu2v0ku
             reader.Read();
             Assert.Equal("BTC-hasjdfhasjkfjlajn", new PaymentMethodIdJsonConverter().ReadJson(reader, typeof(PaymentMethodId), null,
                 JsonSerializer.CreateDefault()).ToString());
-        }
-
-        [Fact]
-        public void GetDisabledPluginUpdates_ReturnsUpdateWhenNewerVersionAvailable()
-        {
-            var disabled = new Dictionary<string, Version> { { "TestPlugin", new Version(1, 0, 0, 0) } };
-            var available = new Dictionary<string, PluginService.AvailablePlugin>()
-            {
-                { "TestPlugin", MakeAvailablePlugin("TestPlugin", "1.1.0") }
-            };
-
-            var result = UIServerController.ListPluginsViewModel.GetDisabledPluginUpdates(disabled, available);
-
-            Assert.Single(result);
-            Assert.Equal(new Version(1, 1, 0), result["TestPlugin"].Version);
-        }
-
-        [Fact]
-        public void GetDisabledPluginUpdates_NoUpdateWhenSameVersion()
-        {
-            var disabled = new Dictionary<string, Version> { { "TestPlugin", new Version(1, 0, 0, 0) } };
-            var available = new Dictionary<string, PluginService.AvailablePlugin>()
-            {
-                { "TestPlugin", MakeAvailablePlugin("TestPlugin", "1.0.0") }
-            };
-
-            var result = UIServerController.ListPluginsViewModel.GetDisabledPluginUpdates(disabled, available);
-
-            Assert.Empty(result);
-        }
-
-        [Fact]
-        public void GetDisabledPluginUpdates_NoUpdateWhenNoAvailablePlugins()
-        {
-            var disabled = new Dictionary<string, Version> { { "TestPlugin", new Version(1, 0, 0, 0) } };
-            var available = new Dictionary<string, PluginService.AvailablePlugin>();
-
-            var result = UIServerController.ListPluginsViewModel.GetDisabledPluginUpdates(disabled, available);
-
-            Assert.Empty(result);
-        }
-
-        [Fact]
-        public void GetDisabledPluginUpdates_SkipsNullVersion()
-        {
-            var disabled = new Dictionary<string, Version> { { "TestPlugin", null } };
-            var available = new Dictionary<string, PluginService.AvailablePlugin>()
-            {
-                { "TestPlugin", MakeAvailablePlugin("TestPlugin", "1.1.0") }
-            };
-
-            var result = UIServerController.ListPluginsViewModel.GetDisabledPluginUpdates(disabled, available);
-
-            Assert.Empty(result);
-        }
-
-        [Fact]
-        public void GetDisabledPluginUpdates_CaseInsensitiveIdentifierMatching()
-        {
-            var disabled = new Dictionary<string, Version> { { "MyPlugin", new Version(1, 0, 0, 0) } };
-            var available = new Dictionary<string, PluginService.AvailablePlugin>(StringComparer.OrdinalIgnoreCase)
-            {
-                { "myplugin", MakeAvailablePlugin("myplugin", "1.1.0") }
-            };
-
-            var result = UIServerController.ListPluginsViewModel.GetDisabledPluginUpdates(disabled, available);
-
-            Assert.Single(result);
-            Assert.Equal(new Version(1, 1, 0), result["MyPlugin"].Version);
-        }
-
-        [Fact]
-        public void GetDisabledPluginUpdates_UsesNewestVersionFromMultipleEntries()
-        {
-            var disabled = new Dictionary<string, Version> { { "TestPlugin", new Version(1, 0, 0, 0) } };
-            // Build the dictionary the same way the controller does
-            var allPlugins = new[]
-            {
-                MakeAvailablePlugin("TestPlugin", "1.1.0"),
-                MakeAvailablePlugin("TestPlugin", "1.3.0"),
-                MakeAvailablePlugin("TestPlugin", "1.2.0")
-            };
-            var available = new Dictionary<string, PluginService.AvailablePlugin>(StringComparer.OrdinalIgnoreCase);
-            foreach (var p in allPlugins)
-            {
-                if (!available.TryGetValue(p.Identifier, out var existing) || p.Version > existing.Version)
-                    available[p.Identifier] = p;
-            }
-
-            var result = UIServerController.ListPluginsViewModel.GetDisabledPluginUpdates(disabled, available);
-
-            Assert.Single(result);
-            Assert.Equal(new Version(1, 3, 0), result["TestPlugin"].Version);
-        }
-
-        private static PluginService.AvailablePlugin MakeAvailablePlugin(
-            string identifier, string version, params (string id, string condition)[] dependencies)
-        {
-            return new PluginService.AvailablePlugin
-            {
-                Identifier = identifier,
-                Name = identifier,
-                Version = Version.Parse(version),
-                Dependencies = dependencies.Select(d => new IBTCPayServerPlugin.PluginDependency
-                {
-                    Identifier = d.id,
-                    Condition = d.condition
-                }).ToArray()
-            };
         }
     }
 }

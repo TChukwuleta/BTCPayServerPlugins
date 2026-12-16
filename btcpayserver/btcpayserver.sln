@@ -1,4 +1,4 @@
-﻿
+
 Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.1.32414.318
@@ -12,13 +12,25 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Misc", "Misc", "{29290EC7-0
 		.editorconfig = .editorconfig
 		Changelog.md = Changelog.md
 		.github\codeql\codeql-config.yml = .github\codeql\codeql-config.yml
+		.github\workflows\ci.yml = .github\workflows\ci.yml
+		.github\workflows\release.yml = .github\workflows\release.yml
 		Build\Common.csproj = Build\Common.csproj
-		.circleci\config.yml = .circleci\config.yml
-		docker-entrypoint.sh = docker-entrypoint.sh
+		Docker\docker-entrypoint.sh = Docker\docker-entrypoint.sh
+		Docker\btcpay-host = Docker\btcpay-host
 		Dockerfile = Dockerfile
-		.circleci\run-tests.sh = .circleci\run-tests.sh
 		Build\Version.csproj = Build\Version.csproj
-		.circleci\check-btcpay-plugin-compat.sh = .circleci\check-btcpay-plugin-compat.sh
+		.github\FUNDING.yml = .github\FUNDING.yml
+		.github\ISSUE_TEMPLATE\config.yml = .github\ISSUE_TEMPLATE\config.yml
+		.github\ISSUE_TEMPLATE\bug_report.yml = .github\ISSUE_TEMPLATE\bug_report.yml
+		.github\workflows\codeql.yml = .github\workflows\codeql.yml
+		.github\scripts\Kukks.asc = .github\scripts\Kukks.asc
+		.github\scripts\can-build.sh = .github\scripts\can-build.sh
+		.github\scripts\check-btcpay-plugin-compat.sh = .github\scripts\check-btcpay-plugin-compat.sh
+		.github\scripts\nicolasdorier.asc = .github\scripts\nicolasdorier.asc
+		.github\scripts\rockstardev.asc = .github\scripts\rockstardev.asc
+		.github\scripts\run-tests.sh = .github\scripts\run-tests.sh
+		.github\scripts\verify-signed-commit.sh = .github\scripts\verify-signed-commit.sh
+		.github\scripts\collect-artifacts.sh = .github\scripts\collect-artifacts.sh
 	EndProjectSection
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "BTCPayServer.Rating", "BTCPayServer.Rating\BTCPayServer.Rating.csproj", "{6DC77459-D52F-45EE-B3F3-315043D33A1B}"

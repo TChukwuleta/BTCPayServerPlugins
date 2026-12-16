@@ -13,6 +13,16 @@ namespace Microsoft.AspNetCore.Mvc
     public static class UrlHelperExtensions
     {
 #nullable enable
+        private static object InvoiceCheckoutRouteValues(string invoiceId, string? paymentMethodId = null, string? view = null)
+            => new { invoiceId, paymentMethodId, view };
+
+        public static string InvoiceCheckout(this IUrlHelper urlHelper, string invoiceId, string? paymentMethodId = null, string? view = null)
+            => urlHelper.Action(nameof(UIInvoiceController.Checkout), "UIInvoice", InvoiceCheckoutRouteValues(invoiceId, paymentMethodId, view))
+               ?? throw new InvalidOperationException("Unable to generate checkout URL.");
+
+        public static RedirectToActionResult RedirectToInvoiceCheckout(this Controller controller, string invoiceId, string? paymentMethodId = null, string? view = null)
+            => controller.RedirectToAction(nameof(UIInvoiceController.Checkout), "UIInvoice", InvoiceCheckoutRouteValues(invoiceId, paymentMethodId, view));
+
         public static Uri ActionAbsolute(this IUrlHelper helper, HttpRequest request, string? action, string? controller, object? values)
         => request.GetAbsoluteUriNoPathBase(new Uri(helper.Action(action, controller, values) ?? "", UriKind.Relative));
         public static Uri ActionAbsolute(this IUrlHelper helper, HttpRequest request, string? action, string? controller)
@@ -25,7 +35,11 @@ namespace Microsoft.AspNetCore.Mvc
                 return url;
             if (httpRequest is null)
                 return null;
-            if (Uri.TryCreate(url, UriKind.Absolute, out var r) && r.Host.Equals(httpRequest.Host.Host) && (!httpRequest.IsHttps || r.Scheme == "https"))
+            if (Uri.TryCreate(url, UriKind.Absolute, out var r) &&
+                (r.Scheme == Uri.UriSchemeHttp || r.Scheme == Uri.UriSchemeHttps) &&
+                r.Scheme.Equals(httpRequest.Scheme, StringComparison.OrdinalIgnoreCase) &&
+                r.Host.Equals(httpRequest.Host.Host, StringComparison.OrdinalIgnoreCase) &&
+                r.Port == (httpRequest.Host.Port ?? (httpRequest.IsHttps ? 443 : 80)))
                 return url;
             return null;
         }
@@ -72,6 +86,8 @@ namespace Microsoft.AspNetCore.Mvc
                 scheme, host, pathbase);
         }
 
+        public static string PullPaymentLink(this LinkGenerator urlHelper, string pullPaymentId, RequestBaseUrl baseUrl)
+        => PullPaymentLink(urlHelper, pullPaymentId, baseUrl.Scheme, baseUrl.Host, baseUrl.PathBase);
         public static string PullPaymentLink(this LinkGenerator urlHelper, string pullPaymentId, string scheme, HostString host, string pathbase)
         {
             return urlHelper.GetUriByAction(
@@ -82,13 +98,7 @@ namespace Microsoft.AspNetCore.Mvc
         }
 
         public static string CheckoutLink(this LinkGenerator urlHelper, string invoiceId, string scheme, HostString host, string pathbase)
-        {
-            return urlHelper.GetUriByAction(
-                action: nameof(UIInvoiceController.Checkout),
-                controller: "UIInvoice",
-                values: new { invoiceId },
-                scheme, host, pathbase);
-        }
+            => urlHelper.InvoiceCheckoutLink(invoiceId, new RequestBaseUrl(scheme, host, pathbase));
 #nullable enable
         public static string ReceiptLink(this LinkGenerator urlHelper, string invoiceId, RequestBaseUrl baseUrl)
             => urlHelper.GetUriByAction(
@@ -102,7 +112,7 @@ namespace Microsoft.AspNetCore.Mvc
             => urlHelper.GetUriByAction(
                     action: nameof(UIInvoiceController.Checkout),
                     controller: "UIInvoice",
-                    values: new { invoiceId },
+                    values: InvoiceCheckoutRouteValues(invoiceId),
                     baseUrl
                 );
 

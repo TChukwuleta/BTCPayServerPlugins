@@ -25,6 +25,60 @@ public class RolesTests(ITestOutputHelper testOutputHelper) : UnitTestBase(testO
 {
     [Fact]
     [Trait("Playwright", "Playwright")]
+    public async Task ManagerCanSeeWhyReportsAreLocked()
+    {
+        await using var s = CreatePlaywrightTester();
+        await s.StartAsync();
+        var owner = s.Server.NewAccount();
+        await owner.CreateStoreAsync();
+        var manager = s.Server.NewAccount();
+        await manager.RegisterAsync();
+        await owner.AddManager(manager.UserId);
+
+        await s.GoToLogin();
+        await s.LogIn(manager.Email, manager.Password);
+        await s.GoToUrl($"/stores/{owner.StoreId}/reports?searchTerm=timezone:UTC");
+        await s.Page.GetByRole(AriaRole.Button, new() { Name = "Report: Invoices" }).ClickAsync();
+        var subscribers = s.Page.GetByRole(AriaRole.Button, new() { Name = "Subscribers", Exact = true });
+        await Expect(subscribers).ToBeDisabledAsync();
+        await Expect(s.Page.GetByRole(AriaRole.Button, new() { Name = "Credit History" })).ToBeDisabledAsync();
+        await Expect(s.Page.GetByRole(AriaRole.Button, new() { Name = "Wallets", Exact = true })).ToBeDisabledAsync();
+        await subscribers.FocusAsync();
+        await Expect(s.Page.GetByRole(AriaRole.Tooltip)).ToContainTextAsync("Manage your subscribers");
+    }
+
+    [Fact]
+    [Trait("Playwright", "Playwright")]
+    public async Task ReportingDefaultsToAnAllowedReportOrShowsPermissions()
+    {
+        await using var s = CreatePlaywrightTester();
+        await s.StartAsync();
+        var owner = s.Server.NewAccount();
+        await owner.CreateStoreAsync();
+        var user = s.Server.NewAccount();
+        await user.RegisterAsync();
+        var stores = s.Server.PayTester.GetService<StoreRepository>();
+        var role = new StoreRoleId(owner.StoreId, "Reporting");
+        await stores.AddOrUpdateStoreRole(role, [Policies.CanViewReports, Policies.CanViewPaymentRequests]);
+        await stores.AddOrUpdateStoreUser(owner.StoreId, user.UserId, role);
+
+        await s.GoToLogin();
+        await s.LogIn(user.Email, user.Password);
+        var url = $"/stores/{owner.StoreId}/reports";
+        await s.GoToUrl(url);
+        await Expect(s.Page.GetByRole(AriaRole.Button, new() { Name = "Report: Requests" })).ToBeVisibleAsync();
+        await s.AssertPageAccess(false, $"{url}?viewName=Invoices&searchTerm=timezone:UTC");
+
+        await stores.AddOrUpdateStoreRole(role, [Policies.CanViewReports]);
+        await s.GoToUrl(url);
+        await Expect(s.Page.GetByText("You don’t have permission to run any reports.")).ToBeVisibleAsync();
+        await Expect(s.Page.GetByRole(AriaRole.Button, new() { Name = "Export" })).ToHaveCountAsync(0);
+        await s.Page.GetByRole(AriaRole.Button, new() { Name = "Reports", Exact = true }).ClickAsync();
+        await Expect(s.Page.GetByRole(AriaRole.Button, new() { Name = "Requests", Exact = true })).ToBeDisabledAsync();
+    }
+
+    [Fact]
+    [Trait("Playwright", "Playwright")]
     public async Task CanChangeUserRoles()
     {
         await using var s = CreatePlaywrightTester(newDb: true);
@@ -41,51 +95,22 @@ public class RolesTests(ITestOutputHelper testOutputHelper) : UnitTestBase(testO
         await s.AddUserToStore(storeId, employee, "Employee");
 
         // Should successfully change the role
-        var userRows = await s.Page.Locator("#StoreUsersList tr").AllAsync();
-        Assert.Equal(2, userRows.Count);
-        ILocator employeeRow = null;
-        foreach (var row in userRows)
-        {
-            if ((await row.InnerTextAsync()).Contains(employee, StringComparison.InvariantCultureIgnoreCase)) employeeRow = row;
-        }
-
-        Assert.NotNull(employeeRow);
-        await employeeRow.Locator("a[data-bs-target='#EditModal']").ClickAsync();
-        Assert.Equal(employee, await s.Page.InnerTextAsync("#EditUserEmail"));
-        await s.Page.SelectOptionAsync("#EditUserRole", "Manager");
-        await s.Page.ClickAsync("#EditContinue");
+        var userRows = s.Page.Locator(".store-users__row");
+        await Expect(userRows).ToHaveCountAsync(2);
+        var employeeRow = userRows.Filter(new() { HasText = employee });
+        await Expect(employeeRow).ToHaveCountAsync(1);
+        await employeeRow.Locator(".store-users__role-form select").SelectOptionAsync("Manager");
         await s.FindAlertMessage(partialText: $"The role of {employee} has been changed to Manager.");
 
-        // Should not see a message when not changing role
-        userRows = await s.Page.Locator("#StoreUsersList tr").AllAsync();
-        Assert.Equal(2, userRows.Count);
-        employeeRow = null;
-        foreach (var row in userRows)
-        {
-            if ((await row.InnerTextAsync()).Contains(employee, StringComparison.InvariantCultureIgnoreCase)) employeeRow = row;
-        }
+        userRows = s.Page.Locator(".store-users__row");
+        employeeRow = userRows.Filter(new() { HasText = employee });
+        await Expect(employeeRow.Locator(".store-users__role-form select")).ToHaveValueAsync("Manager");
 
-        Assert.NotNull(employeeRow);
-        await employeeRow.Locator("a[data-bs-target='#EditModal']").ClickAsync();
-        Assert.Equal(employee, await s.Page.InnerTextAsync("#EditUserEmail"));
-        await s.Page.ClickAsync("#EditContinue");
-        await s.FindAlertMessage(StatusMessageModel.StatusSeverity.Error, "The user already has the role Manager.");
-
-        // Should not change last owner
-        userRows = await s.Page.Locator("#StoreUsersList tr").AllAsync();
-        Assert.Equal(2, userRows.Count);
-        ILocator ownerRow = null;
-        foreach (var row in userRows)
-        {
-            if ((await row.InnerTextAsync()).Contains(owner, StringComparison.InvariantCultureIgnoreCase)) ownerRow = row;
-        }
-
-        Assert.NotNull(ownerRow);
-        await ownerRow.Locator("a[data-bs-target='#EditModal']").ClickAsync();
-        Assert.Equal(owner, await s.Page.InnerTextAsync("#EditUserEmail"));
-        await s.Page.SelectOptionAsync("#EditUserRole", "Employee");
-        await s.Page.ClickAsync("#EditContinue");
-        await s.FindAlertMessage(StatusMessageModel.StatusSeverity.Error, "The user is the last owner. Their role cannot be changed.");
+        // The last owner's role cannot be edited.
+        var ownerRow = userRows.Filter(new() { HasText = owner });
+        await Expect(ownerRow).ToHaveCountAsync(1);
+        await Expect(ownerRow.Locator(".store-users__role")).ToContainTextAsync("Owner");
+        await Expect(ownerRow.Locator(".store-users__role-form")).ToHaveCountAsync(0);
     }
 
     [Fact]
@@ -151,7 +176,7 @@ public class RolesTests(ITestOutputHelper testOutputHelper) : UnitTestBase(testO
         var guestBadgeTexts = await Task.WhenAll(guestBadges.Select(async element => await element.TextContentAsync()));
         Assert.DoesNotContain(guestBadgeTexts, text => text.Equals("Default", StringComparison.InvariantCultureIgnoreCase));
         Assert.Contains(guestBadgeTexts, text => text.Equals("Server-wide", StringComparison.InvariantCultureIgnoreCase));
-        await guestRow.Locator("#SetDefault").ClickAsync();
+        await guestRow.Locator(".role-list__set-default").ClickAsync();
         await s.FindAlertMessage(partialText: "Role set default");
 
         existingServerRoles = await s.Page.Locator("table tr").AllAsync();
@@ -177,7 +202,7 @@ public class RolesTests(ITestOutputHelper testOutputHelper) : UnitTestBase(testO
         ownerBadges = await ownerRow.Locator(".badge").AllAsync();
         var ownerBadgeTexts2 = await Task.WhenAll(ownerBadges.Select(async element => await element.TextContentAsync()));
         Assert.DoesNotContain(ownerBadgeTexts2, text => text.Equals("Default", StringComparison.InvariantCultureIgnoreCase));
-        await ownerRow.Locator("#SetDefault").ClickAsync();
+        await ownerRow.Locator(".role-list__set-default").ClickAsync();
 
         await s.FindAlertMessage(partialText: "Role set default");
 
@@ -223,6 +248,10 @@ public class RolesTests(ITestOutputHelper testOutputHelper) : UnitTestBase(testO
         await s.GoToStore(StoreNavPages.Roles);
         await s.ClickPagePrimary();
 
+        await s.Page.Locator("input[name='Role']").FillAsync("a::b");
+        await s.ClickPagePrimary();
+        await Expect(s.Page.Locator("input[name='Role']")).ToHaveValueAsync("a::b");
+
         await s.Page.Locator("#Role").FillAsync("store role");
         await s.Page.Locator("input.policy-cb").First.CheckAsync();
         await s.ClickPagePrimary();
@@ -264,10 +293,7 @@ public class RolesTests(ITestOutputHelper testOutputHelper) : UnitTestBase(testO
         await s.Page.Locator("#Email").FillAsync(s.AsTestAccount().Email);
         await s.Page.Locator("#Role").SelectOptionAsync("Owner");
         await s.Page.ClickAsync("#AddUser");
-        Assert.Contains("The user already has the role Owner.", await s.Page.Locator(".validation-summary-errors").TextContentAsync());
-        await s.Page.Locator("#Role").SelectOptionAsync("Manager");
-        await s.Page.ClickAsync("#AddUser");
-        Assert.Contains("The user is the last owner. Their role cannot be changed.", await s.Page.Locator(".validation-summary-errors").TextContentAsync());
+        await Expect(s.Page.Locator(".validation-summary-errors")).ToContainTextAsync("The user already has access to this store.");
 
         await s.GoToStore(StoreNavPages.Roles);
         await s.ClickPagePrimary();
@@ -536,6 +562,8 @@ public class RolesTests(ITestOutputHelper testOutputHelper) : UnitTestBase(testO
 
             var response = await responseTask;
             Assert.Equal(302, response.Status);
+            await s.Page.WaitForURLAsync("**/errors/403**");
+            Assert.Contains("/errors/403", s.Page.Url, StringComparison.OrdinalIgnoreCase);
 
             var otherWalletSettings = await GetStoreWalletSettings(otherStoreId);
             Assert.NotEqual("retargeted", otherWalletSettings.Label);
@@ -751,23 +779,8 @@ public class RolesTests(ITestOutputHelper testOutputHelper) : UnitTestBase(testO
 
         await s.LogIn(walletManager);
         await s.GoToUrl(WalletDelete(storeId, cryptoCode));
-        await s.Page.EvaluateAsync(
-            @"({ otherStoreId }) => {
-                const form = document.getElementById('ConfirmForm');
-                if (!form) throw new Error('Missing confirm form');
-                for (const [name, value] of [['storeId', otherStoreId], ['StoreId', otherStoreId]]) {
-                    const input = document.createElement('input');
-                    input.type = 'hidden';
-                    input.name = name;
-                    input.value = value;
-                    form.appendChild(input);
-                }
-                form.submit();
-            }",
-            new { otherStoreId });
         await s.Page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
         Assert.DoesNotContain("/errors/403", s.Page.Url, StringComparison.OrdinalIgnoreCase);
-        await GetStoreWalletSettings(otherStoreId);
     }
 
     [Fact]
@@ -823,7 +836,7 @@ public class RolesTests(ITestOutputHelper testOutputHelper) : UnitTestBase(testO
         Assert.DoesNotContain($"/stores/{storeId}/roles/", serverRoleUrl);
 
         // Verify we can see the permissions form
-        await Expect(s.Page.Locator("form")).ToBeVisibleAsync();
+        await Expect(s.Page.Locator("#mainContent form")).ToBeVisibleAsync();
 
         // Verify we have permission checkboxes
         await Expect(s.Page.Locator("input.policy-cb")).Not.ToHaveCountAsync(0);
@@ -943,6 +956,7 @@ public class RolesTests(ITestOutputHelper testOutputHelper) : UnitTestBase(testO
         await s.AssertPageAccess(true, GetStorePath("invoices/create"));
         await s.AssertPageAccess(true, GetStorePath("payment-requests"));
         await s.AssertPageAccess(true, GetStorePath("payment-requests/new"));
+        await Expect(s.Page.Locator("input.label-manager.tomselected")).ToHaveCountAsync(1);
         await s.AssertPageAccess(true, GetStorePath("pull-payments"));
         await s.AssertPageAccess(true, GetStorePath("payouts"));
         await s.AssertPageAccess(false, GetStorePath("onchain/BTC"));

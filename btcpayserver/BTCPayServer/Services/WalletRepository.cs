@@ -9,6 +9,7 @@ using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Data;
 using BTCPayServer.Plugins.Wallets.Views.ViewModels;
 using BTCPayServer.Services.Invoices;
+using BTCPayServer.Services.Labels;
 using BTCPayServer.Services.Wallets;
 using Dapper;
 using Microsoft.EntityFrameworkCore;
@@ -257,7 +258,7 @@ namespace BTCPayServer.Services
             var result = new Dictionary<string, WalletTransactionInfo>(wos.Count);
             foreach (var obj in wos.Values)
             {
-                var data = obj.Data is null ? null : JObject.Parse(obj.Data);
+                var data = obj.Data is null ? null : JsonParser.ParseObject(obj.Data);
                 var info = new WalletTransactionInfo(walletId)
                 {
                     Comment = data?["comment"]?.Value<string>(),
@@ -483,7 +484,7 @@ namespace BTCPayServer.Services
             return o.Data is null
                 ? (o.Id, ColorPalette.Default.DeterministicColor(o.Id))
                 : (o.Id,
-                    JObject.Parse(o.Data)["color"]?.Value<string>() ?? ColorPalette.Default.DeterministicColor(o.Id));
+                    JsonParser.ParseObject(o.Data)["color"]?.Value<string>() ?? ColorPalette.Default.DeterministicColor(o.Id));
         }
 
         public async Task<bool> RemoveWalletObjects(WalletObjectId walletObjectId)
@@ -631,7 +632,7 @@ namespace BTCPayServer.Services
                     ctx.WalletObjects.Add(obj);
                 }
 
-                var currentData = obj.Data is null ? new JObject() : JObject.Parse(obj.Data);
+                var currentData = obj.Data is null ? new JObject() : JsonParser.ParseObject(obj.Data);
                 modify(currentData);
                 obj.Data = currentData.ToString();
                 if (obj.Data == "{}")
@@ -653,20 +654,27 @@ namespace BTCPayServer.Services
             }
         }
 
-        const int MaxLabelSize = 50;
         public async Task AddWalletObjectLabels(WalletObjectId id, params string[] labels)
         {
             ArgumentNullException.ThrowIfNull(id);
-            var objs = new List<WalletObjectData>();
+            await AddWalletObjectLabels(new[] { (id, labels) });
+        }
+
+        public async Task AddWalletObjectLabels((WalletObjectId id, string[] labels)[] reqs)
+        {
+            var objs = new Dictionary<WalletObjectId, WalletObjectData>();
             var links = new List<WalletObjectLinkData>();
-            objs.Add(NewWalletObjectData(id));
-            foreach (var l in labels.Select(l => l.Trim().Truncate(MaxLabelSize)))
+            foreach (var (id, labels) in reqs)
             {
-                var label = CreateLabel(id.WalletId, l);
-                objs.Add(label.ObjectData);
-                links.Add(NewWalletObjectLinkData(label.Id, id));
+                objs.TryAdd(id, NewWalletObjectData(id));
+                foreach (var l in labels.Select(l => l.Trim().Truncate(StoreLabelRepository.MaxLabelSize)).Distinct())
+                {
+                    var label = CreateLabel(id.WalletId, l);
+                    objs.TryAdd(label.Id, label.ObjectData);
+                    links.Add(NewWalletObjectLinkData(label.Id, id));
+                }
             }
-            await EnsureCreated(objs, links);
+            await EnsureCreated(objs.Values.ToList(), links);
         }
         public Task AddWalletTransactionAttachment(WalletId walletId, uint256 txId, Attachment attachment)
         {
@@ -760,7 +768,7 @@ namespace BTCPayServer.Services
         {
             ArgumentNullException.ThrowIfNull(id);
             oldLabel = oldLabel.Trim();
-            newLabel = newLabel.Trim().Truncate(MaxLabelSize);
+            newLabel = newLabel.Trim().Truncate(StoreLabelRepository.MaxLabelSize);
 
             if (oldLabel == newLabel)
                 return true;

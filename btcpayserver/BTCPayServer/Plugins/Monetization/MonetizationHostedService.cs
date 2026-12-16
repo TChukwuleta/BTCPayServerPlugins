@@ -3,7 +3,6 @@ using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using BTCPayServer.Abstractions;
 using BTCPayServer.Data;
 using BTCPayServer.Data.Subscriptions;
 using BTCPayServer.Events;
@@ -24,14 +23,15 @@ public class MonetizationHostedService(
     EventAggregator eventAggregator,
     SettingsRepository settingsRepository,
     UserService userService,
-    BTCPayServerSecurityStampValidator.DisabledUsers disabledUsers,
+    BTCPayServerSecurityStampValidator.SecurityStampInvalidator securityStampInvalidator,
     ISettingsAccessor<MonetizationSettings> monetizationSettingsAccessor,
     IServiceScopeFactory serviceScopeFactory,
+    SubscriptionHostedService subsService,
     Logs logger) : EventHostedServiceBase(eventAggregator, logger)
 {
-    public class MonetizationLockoutUpdated((string UserId, bool LockoutEnabled)[] updated)
+    public class MonetizationAccessUpdated((string UserId, bool Restricted)[] updated)
     {
-        public (string UserId, bool LockoutEnabled)[] Updated { get; } = updated;
+        public (string UserId, bool Restricted)[] Updated { get; } = updated;
     }
 
     protected override void SubscribeToEvents()
@@ -44,6 +44,7 @@ public class MonetizationHostedService(
         this.SubscribeAny<UserEvent.BypassMonetizationChanged>();
         this.SubscribeAny<UserEvent.Registered>();
         this.SubscribeAny<UserEvent.Deleted>();
+        this.SubscribeAny<UserEvent.DisabledChanged>();
     }
 
     protected override async Task ProcessEvent(object evt, CancellationToken cancellationToken)
@@ -73,30 +74,23 @@ public class MonetizationHostedService(
                 callbackGenerator.BaseUrl = newSub.RequestBaseUrl;
                 EventAggregator.Publish(await UserEvent.Registered.Create(user, null, callbackGenerator));
             }
-            else
+        }
+
+        if (evt is SubscriptionEvent.SubscriberActivated or SubscriptionEvent.SubscriberDisabled ||
+            (evt is SubscriptionEvent.PlanStarted ps && ps.PreviousPlan.Id != ps.Subscriber.Plan.Id))
+        {
+            var subscriber = ((SubscriptionEvent.SubscriberEvent)evt).Subscriber;
+            if (subscriber.GetApplicationUserId() is { } subscriberUserId)
             {
-                var existing = await userManager.FindByEmailAsync(email ?? "");
-                if (existing is not null)
-                    await AttachUserIdToSubscriber(existing.Id, newSub);
+                await using var ctx = dbContextFactory.CreateContext();
+                await UpdateUserAccessRestrictions(ctx, subscriber.OfferingId, [subscriberUserId]);
             }
         }
 
-        if (evt is SubscriptionEvent.SubscriberActivated or SubscriptionEvent.SubscriberDisabled)
-        {
-            await UpdateUserLockout((SubscriptionEvent.SubscriberEvent)evt, userManager, evt is SubscriptionEvent.SubscriberActivated);
-        }
-
-        if (evt is SubscriptionEvent.PlanStarted ps && ps.PreviousPlan.Id != ps.Subscriber.Plan.Id)
+        if (evt is SubscriptionEvent.PlanUpdated pu && monetizationSettingsAccessor.Settings.OfferingId == pu.Plan.OfferingId)
         {
             await using var ctx = dbContextFactory.CreateContext();
-            var canAccess = await ctx.Plans.HasFeature(ps.Subscriber.PlanId, MonetizationFeatures.CanAccess);
-            await UpdateUserLockout(ps, userManager, canAccess);
-        }
-
-        if (evt is SubscriptionEvent.PlanUpdated pu)
-        {
-            await using var ctx = dbContextFactory.CreateContext();
-            await UpdateUserLockoutStatus(ctx, pu.Plan);
+            await UpdateUserAccessRestrictions(ctx, pu.Plan);
         }
 
 
@@ -106,49 +100,40 @@ public class MonetizationHostedService(
                 DefaultPlanId: { } byPassDefaultPlanId
             })
         {
-            if (changed.Bypass)
+            await using var ctx = dbContextFactory.CreateContext();
+            var userSub = await ctx.Subscribers.GetBySelector(byPassOfferingId, CustomerSelector.ByIdentity(SubscriberDataExtensions.IdentityType, changed.User.Id));
+            if (userSub is not null)
             {
-                await using var ctx = dbContextFactory.CreateContext();
-                var userSub = await ctx.Subscribers.GetBySelector(byPassOfferingId, CustomerSelector.ByIdentity(SubscriberDataExtensions.IdentityType, changed.User.Id));
-                if (userSub is not null)
-                {
-                    await userService.SetDisabled(changed.User.Id, false);
-                    disabledUsers.Remove(changed.User.Id);
-                    EventAggregator.Publish(new MonetizationLockoutUpdated([(changed.User.Id, false)]));
-                }
+                await UpdateUserAccessRestrictions(ctx, byPassOfferingId, [changed.User.Id]);
             }
-            else
+            else if (!changed.Bypass)
             {
-                await using var ctx = dbContextFactory.CreateContext();
-                var userSub = await ctx.Subscribers.GetBySelector(byPassOfferingId, CustomerSelector.ByIdentity(SubscriberDataExtensions.IdentityType, changed.User.Id));
-                if (userSub is not null)
+                var inserted = await MigrateUsers(byPassOfferingId, byPassDefaultPlanId, OneUserQuery, parameters =>
                 {
-                    var shouldBeLocked = !userSub.IsActive || userSub.Phase == SubscriberData.PhaseTypes.Expired;
-                    if (shouldBeLocked)
-                    {
-                        await userService.SetDisabled(changed.User.Id, true);
-                        disabledUsers.Add(changed.User.Id);
-                        EventAggregator.Publish(new MonetizationLockoutUpdated([(changed.User.Id, true)]));
-                    }
-                }
-                else
+                    parameters.Add("userId", changed.User.Id);
+                    parameters.Add("email", changed.User.Email);
+                    parameters.Add("customerId", CustomerData.GenerateId());
+                });
+                if (inserted.Length == 1)
                 {
-                    var inserted = await MigrateUsers(byPassOfferingId, byPassDefaultPlanId, OneUserQuery, parameters =>
-                    {
-                        parameters.Add("userId", changed.User.Id);
-                        parameters.Add("email", changed.User.Email);
-                        parameters.Add("customerId", CustomerData.GenerateId());
-                    });
-                    if (inserted.Length == 1)
-                    {
-                        var s = await ctx.Subscribers.GetByCustomerId(inserted[0].CustomerId, byPassOfferingId);
-                        if (s is not null)
-                            EventAggregator.Publish(new SubscriptionEvent.NewSubscriber(s, changed.RequestBaseUrl));
-                    }
+                    var s = await ctx.Subscribers.GetByCustomerId(inserted[0].CustomerId, byPassOfferingId);
+                    if (s is not null)
+                        EventAggregator.Publish(new SubscriptionEvent.NewSubscriber(s, changed.RequestBaseUrl));
                 }
             }
         }
 
+        if (evt is UserEvent.DisabledChanged { Disabled: true, Source: not nameof(MonetizationHostedService) } disabledChanged &&
+            monetizationSettingsAccessor.Settings is { OfferingId: { } dcOfferingId })
+        {
+            await using var ctx = dbContextFactory.CreateContext();
+            var sub = await ctx.Subscribers.GetBySelector(dcOfferingId,
+                CustomerSelector.ByIdentity(SubscriberDataExtensions.IdentityType, disabledChanged.User.Id));
+            if (sub is { IsSuspended: false })
+            {
+                await subsService.Suspend(sub.Id, "Account disabled by administrator");
+            }
+        }
 
         if (evt is UserEvent.Registered reg && monetizationSettingsAccessor.Settings is
             {
@@ -191,17 +176,6 @@ public class MonetizationHostedService(
                               DELETE FROM customers_identities ci
                               WHERE ci.type = @type AND ci.value = @id;
                               """, new { type = Monetization.SubscriberDataExtensions.IdentityType, id = deleted.User.Id });
-        }
-    }
-
-    private async Task UpdateUserLockout(SubscriptionEvent.SubscriberEvent evt, UserManager<ApplicationUser> userManager, bool activated)
-    {
-        var userId = evt.Subscriber.GetApplicationUserId();
-        var user = await userManager.FindByIdAsync(userId ?? "");
-        if (user is not null &&
-            await userService.SetDisabled(user.Id, !activated) is not UserService.SetDisabledResult.Error)
-        {
-            EventAggregator.Publish(new MonetizationLockoutUpdated([(user.Id, !activated)]));
         }
     }
 
@@ -351,55 +325,96 @@ public class MonetizationHostedService(
         if (userIds.Length != 0)
         {
             await SubscriptionHostedService.UpdatePlanStats(ctx, plan.Id);
-            await UpdateUserLockoutStatus(ctx, plan, userIds.Select(c => c.UserId).ToArray());
+            await UpdateUserAccessRestrictions(ctx, plan.OfferingId, userIds.Select(c => c.UserId).ToArray());
             // We expect the caller to call NewSubscriberEvent.
         }
 
         return userIds;
     }
 
-    private async Task UpdateUserLockoutStatus(ApplicationDbContext ctx, PlanData plan, string[]? userIds = null)
+    private async Task UpdateUserAccessRestrictions(ApplicationDbContext ctx, PlanData plan)
+        => await UpdateUserAccessRestrictions(ctx, plan.OfferingId, await GetUserIdsInPlan(ctx, plan));
+
+    private async Task UpdateUserAccessRestrictions(ApplicationDbContext ctx, string offeringId, string[] userIds)
     {
-        if (userIds is null)
-            userIds = await GetUserIdsInPlan(ctx, plan);
         if (userIds.Length == 0)
             return;
-        var canAccess = await ctx.Plans.HasFeature(plan.Id, MonetizationFeatures.CanAccess);
         var updated = (await ctx.Database.GetDbConnection()
-            .QueryAsync<(string UserId, bool LockoutEnabled)>("""
-                          WITH
-                          subs AS (
-                              SELECT user_id AS user_id,
-                                     NOT (ss.active AND @canAccess) AS lockout_enabled,
-                                     CASE WHEN (ss.active AND @canAccess) THEN NULL ELSE 'infinity'::timestamptz END lockout_end
-                              FROM unnest(@userIds) AS user_id
-                                       JOIN customers_identities ci ON ci.type = @applicationUserId AND ci.value = user_id
-                                       JOIN subs_subscribers ss ON ss.customer_id = ci.customer_id
-                                       JOIN "AspNetUsers" ON "AspNetUsers"."Id" = user_id
-                              WHERE ss.plan_id = @planId
+            .QueryAsync<(string UserId, bool Restricted)>("""
+                          WITH exempt_users AS (
+                              SELECT "Id" AS user_id
+                              FROM "AspNetUsers"
+                              WHERE "BypassMonetization"
+                              UNION
+                              SELECT user_role."UserId"
+                              FROM "AspNetUserRoles" user_role
+                              JOIN "AspNetRoles" role ON role."Id" = user_role."RoleId"
+                              WHERE role."Name" = @adminRole
+                          ),
+                          desired AS (
+                              SELECT requested.user_id, exempt.user_id IS NULL AND NOT (ss.active AND EXISTS (
+                                  SELECT 1 FROM subs_plans_features plan_feature
+                                  JOIN subs_features feature ON feature.id = plan_feature.feature_id
+                                  WHERE plan_feature.plan_id = ss.plan_id AND feature.custom_id = @canAccessFeature
+                              )) AS restricted
+                              FROM unnest(@userIds) AS requested(user_id)
+                              JOIN customers_identities ci ON ci.type = @applicationUserId AND ci.value = requested.user_id
+                              JOIN subs_subscribers ss ON ss.customer_id = ci.customer_id
+                              LEFT JOIN exempt_users exempt ON exempt.user_id = requested.user_id
+                              JOIN "AspNetUsers" ON "AspNetUsers"."Id" = requested.user_id
+                              WHERE ss.offering_id = @offeringId
+                          ),
+                          deleted AS (
+                              DELETE FROM user_access_restrictions restriction
+                              USING desired
+                              WHERE restriction.user_id = desired.user_id
+                                AND restriction.type = @restrictionType
+                                AND NOT desired.restricted
+                              RETURNING restriction.user_id, false AS restricted
+                          ),
+                          inserted AS (
+                              INSERT INTO user_access_restrictions (user_id, type, created_at)
+                              SELECT user_id, @restrictionType, NOW()
+                              FROM desired
+                              WHERE restricted
+                              ON CONFLICT DO NOTHING
+                              RETURNING user_id, true AS restricted
+                          ),
+                          changed AS (
+                              SELECT * FROM deleted
+                              UNION ALL
+                              SELECT * FROM inserted
+                          ),
+                          stamps AS (
+                              UPDATE "AspNetUsers" users
+                              SET "SecurityStamp" = translate(encode(decode(md5(users."Id" || @salt), 'hex'), 'base64'), '/=+-', ''),
+                                  "ConcurrencyStamp" = md5(users."Id" || @salt || 'concurrency')
+                              FROM changed
+                              WHERE users."Id" = changed.user_id AND changed.restricted
+                              RETURNING users."Id"
                           )
-                          UPDATE "AspNetUsers"
-                          SET "LockoutEnabled" = subs.lockout_enabled,
-                              "LockoutEnd" = subs.lockout_end,
-                              "SecurityStamp" = translate(encode(decode(md5("Id" || @salt), 'hex'), 'base64'), '/=+-', '')
-                          FROM subs WHERE "AspNetUsers"."Id" = subs.user_id AND ("AspNetUsers"."LockoutEnabled" IS DISTINCT FROM subs.lockout_enabled OR "AspNetUsers"."LockoutEnd" IS DISTINCT FROM subs.lockout_end)
-                          RETURNING "Id", "LockoutEnabled";
+                          SELECT user_id, restricted
+                          FROM changed
                           """,
-                new{
+                new
+                {
                     userIds,
-                    planId = plan.Id,
-                    salt = RandomUtils.GetUInt256().ToString(),
+                    offeringId,
                     applicationUserId = SubscriberDataExtensions.IdentityType,
-                    canAccess
+                    canAccessFeature = MonetizationFeatures.CanAccess,
+                    adminRole = Roles.ServerAdmin,
+                    restrictionType = UserAccessRestrictionConstants.Monetization,
+                    salt = RandomUtils.GetUInt256().ToString()
                 })).ToArray();
-        foreach (var update in updated)
-            if (update.LockoutEnabled)
-                disabledUsers.Add(update.UserId);
-            else
-                disabledUsers.Remove(update.UserId);
 
-        await ctx.Users.UpdateStoreNoActiveUserForUsers(updated.Select(u => u.UserId).ToArray());
-        EventAggregator.Publish(new MonetizationLockoutUpdated(updated));
+        foreach (var update in updated.Where(update => update.Restricted))
+            securityStampInvalidator.Invalidate(update.UserId);
+
+        if (updated.Length == 0)
+            return;
+
+        await ctx.Users.UpdateStoreNoActiveUserForUsers(updated.Select(update => update.UserId).ToArray());
+        EventAggregator.Publish(new MonetizationAccessUpdated(updated));
     }
 
     private static async Task<string[]> GetUserIdsInPlan(ApplicationDbContext ctx, PlanData plan)

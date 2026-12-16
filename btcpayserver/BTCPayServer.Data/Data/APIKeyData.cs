@@ -1,5 +1,5 @@
 using System;
-using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations.Schema;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 
@@ -7,16 +7,19 @@ namespace BTCPayServer.Data
 {
     public class APIKeyData : IHasBlob<APIKeyBlob>
     {
-        [MaxLength(50)]
+        public const string IdPrefix = "akid";
+        public DateTimeOffset? CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+        [Column("expires_at", TypeName = "timestamptz")]
+        public DateTimeOffset? ExpiresAt { get; set; }
         public string Id { get; set; }
+        public string Hash { get; set; }
 
-        [MaxLength(50)]
+        public string Key { get; set; }
+        public string Prefix { get; set; }
+
         public string StoreId { get; set; }
 
-        [MaxLength(50)]
         public string UserId { get; set; }
-
-        public APIKeyType Type { get; set; } = APIKeyType.Legacy;
 
         [Obsolete("Use Blob2 instead")]
         public byte[] Blob { get; set; }
@@ -28,6 +31,8 @@ namespace BTCPayServer.Data
 
         internal static void OnModelCreating(ModelBuilder builder, DatabaseFacade databaseFacade)
         {
+            builder.Entity<APIKeyData>().Property(x => x.CreatedAt).HasColumnName("CreatedAt").HasColumnType("timestamptz")
+                .HasDefaultValueSql("now()");
             builder.Entity<APIKeyData>()
                    .HasOne(o => o.StoreData)
                    .WithMany(i => i.APIKeys)
@@ -42,22 +47,23 @@ namespace BTCPayServer.Data
                 .HasIndex(o => o.StoreId);
 
             builder.Entity<APIKeyData>()
+                .HasIndex(o => o.ExpiresAt)
+                .HasDatabaseName("idx_api_keys_expires_at")
+                .HasFilter("expires_at IS NOT NULL");
+
+            builder.Entity<APIKeyData>()
                 .Property(o => o.Blob2)
                 .HasColumnType("JSONB");
         }
+
+        public static bool IsId(string apiKeyId)
+        => apiKeyId.StartsWith(APIKeyData.IdPrefix + "_", StringComparison.OrdinalIgnoreCase);
     }
 
     public class APIKeyBlob
     {
         public string[] Permissions { get; set; }
-        public string ApplicationIdentifier { get; set; }
-        public string ApplicationAuthority { get; set; }
+        public string PathPolicy { get; set; }
 
-    }
-
-    public enum APIKeyType
-    {
-        Legacy,
-        Permanent
     }
 }

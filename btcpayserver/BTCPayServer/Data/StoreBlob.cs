@@ -37,6 +37,7 @@ namespace BTCPayServer.Data
         public bool LightningAmountInSatoshi { get; set; }
         public bool LightningPrivateRouteHints { get; set; }
         public bool OnChainWithLnInvoiceFallback { get; set; }
+        public bool AllowZeroAmountInvoices { get; set; }
         public bool LazyPaymentMethods { get; set; }
         public bool RedirectAutomatically { get; set; }
         public bool ShowRecommendedFee { get; set; }
@@ -75,7 +76,7 @@ namespace BTCPayServer.Data
             return string.Join(',', DefaultCurrencyPairs.Select(c => c.ToString()));
         }
 
-        public string DefaultLang { get; set; }
+        public string StorefrontLanguage { get; set; }
         [DefaultValue(typeof(TimeSpan), "1.00:00:00")]
         [JsonProperty(DefaultValueHandling = DefaultValueHandling.Populate)]
         [JsonConverter(typeof(TimeSpanJsonConverter.Minutes))]
@@ -130,17 +131,12 @@ namespace BTCPayServer.Data
                 else
                 {
                     preferredSource = false;
-                    rules.Spread = spread;
-                    return rules;
+                    return rules.ChangeSpread(spread);
                 }
             }
 
             public RateRules GetDefaultRateRules(DefaultRulesCollection defaultRules, decimal spread)
-            {
-                var rules = defaultRules.WithPreferredExchange(PreferredExchange);
-                rules.Spread = spread;
-                return rules;
-            }
+            => defaultRules.WithPreferredExchange(PreferredExchange).ChangeSpread(spread);
         }
 
         #nullable  enable
@@ -178,11 +174,11 @@ namespace BTCPayServer.Data
         public string HtmlTitle { get; set; }
         public string CheckoutText { get; set; }
 
-        public bool AutoDetectLanguage { get; set; }
-
 #nullable enable
         [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
         public InvoiceDataBase.ReceiptOptions ReceiptOptions { get; set; }
+        [JsonConverter(typeof(TimeSpanJsonConverter.Days))]
+        public TimeSpan? PublicInvoiceExpiration { get; set; }
 #nullable restore
 
         public bool AnyoneCanInvoice { get; set; }
@@ -208,7 +204,6 @@ namespace BTCPayServer.Data
         public string[] ExcludedPaymentMethods { get; set; }
 
         public EmailSettings EmailSettings { get; set; }
-        public bool PayJoinEnabled { get; set; }
 
         [JsonExtensionData]
         public IDictionary<string, JToken> AdditionalData { get; set; } = new Dictionary<string, JToken>();
@@ -241,6 +236,10 @@ namespace BTCPayServer.Data
         [DefaultValue(false)]
         [JsonProperty(DefaultValueHandling = DefaultValueHandling.Populate)]
         public bool PlaySoundOnPayment { get; set; }
+
+        [DefaultValue(false)]
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Populate)]
+        public bool NfcEnabled { get; set; }
 
 		[JsonConverter(typeof(UnresolvedUriJsonConverter))]
 		public UnresolvedUri PaymentSoundUrl { get; set; }

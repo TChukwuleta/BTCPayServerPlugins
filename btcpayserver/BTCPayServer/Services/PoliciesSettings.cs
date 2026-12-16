@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
@@ -64,6 +65,9 @@ namespace BTCPayServer.Services
         [Display(Name = "Non-admins cannot access the User Creation API Endpoint")]
         public bool DisableNonAdminCreateUserApi { get; set; }
 
+        [Display(Name = "Store owners can add users to their store without an invitation")]
+        public bool AllowStoreOwnersToSkipInvitation { get; set; }
+
         [JsonIgnore]
         [Display(Name = "Non-admins can access the User Creation API Endpoint")]
         public bool EnableNonAdminCreateUserApi
@@ -79,8 +83,6 @@ namespace BTCPayServer.Services
 
         [Display(Name = "Show plugins in pre-release")]
         public bool PluginPreReleases { get; set; }
-
-        public bool DisableSSHService { get; set; }
 
         [Display(Name = "Display app on website root")]
         public string RootAppId { get; set; }

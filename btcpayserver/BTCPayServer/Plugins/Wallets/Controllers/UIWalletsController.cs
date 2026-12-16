@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Data.Common;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net.Mime;
 using System.Text;
@@ -12,17 +13,17 @@ using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
-using BTCPayServer.BIP78.Sender;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
+using BTCPayServer.Components.LabelSelector;
 using BTCPayServer.Data;
+using BTCPayServer.Filters;
 using BTCPayServer.HostedServices;
 using BTCPayServer.ModelBinders;
 using BTCPayServer.Models;
 using BTCPayServer.Plugins.Wallets.Views.ViewModels;
 using BTCPayServer.Payments;
 using BTCPayServer.Payments.Bitcoin;
-using BTCPayServer.Payments.PayJoin;
 using BTCPayServer.Payouts;
 using BTCPayServer.Rating;
 using BTCPayServer.Services;
@@ -32,6 +33,7 @@ using BTCPayServer.Services.Rates;
 using BTCPayServer.Services.Stores;
 using BTCPayServer.Services.Wallets;
 using BTCPayServer.Services.Wallets.Export;
+using BTCPayServer.Services.Wallets.Import;
 using BTCPayServer.Plugins.Wallets;
 using Dapper;
 using Microsoft.AspNetCore.Authorization;
@@ -52,6 +54,7 @@ using StoreData = BTCPayServer.Data.StoreData;
 namespace BTCPayServer.Controllers
 {
     [Route("wallets")]
+    [DisableableUI]
     [Area(WalletsPlugin.Area)]
     [Authorize(Policy = WalletPolicies.CanViewWallet, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     //16mb psbts
@@ -70,8 +73,6 @@ namespace BTCPayServer.Controllers
         IFeeProviderFactory feeRateProvider,
         BTCPayWalletProvider walletProvider,
         WalletReceiveService walletReceiveService,
-        DelayedTransactionBroadcaster broadcaster,
-        PayjoinClient payjoinClient,
         IServiceProvider serviceProvider,
         PullPaymentHostedService pullPaymentHostedService,
         PermissionService permissionService,
@@ -83,6 +84,7 @@ namespace BTCPayServer.Controllers
         TransactionLinkProviders transactionLinkProviders,
         InvoiceRepository invoiceRepository,
         DisplayFormatter displayFormatter,
+        CallbackGenerator callbackGenerator,
         HotwalletSafe hotwalletSafe)
         : Controller
     {
@@ -301,6 +303,7 @@ namespace BTCPayServer.Controllers
                 try
                 {
                     var psbtResponse = await explorer.CreatePSBTAsync(paymentMethod.AccountDerivation, createPSBT, cancellationToken);
+                    psbtResponse.PSBT.AddWitnessUtxoToSegwitInputs();
 
                     signingContext = new SigningContextModel
                     {
@@ -381,6 +384,7 @@ namespace BTCPayServer.Controllers
                 try
                 {
                     var psbtResponse = await explorer.CreatePSBTAsync(paymentMethod.AccountDerivation, createPSBT, cancellationToken);
+                    psbtResponse.PSBT.AddWitnessUtxoToSegwitInputs();
 
                     signingContext = new SigningContextModel
                     {
@@ -413,7 +417,7 @@ namespace BTCPayServer.Controllers
                 switch (model.Command)
                 {
                     case "createpending":
-                        await pendingTransactionService.CreatePendingTransaction(walletId.StoreId, walletId.CryptoCode, psbt, Request.GetRequestBaseUrl());
+                        await pendingTransactionService.CreatePendingTransaction(walletId.StoreId, walletId.CryptoCode, psbt, callbackGenerator.GetRequestBaseUrl());
                         return RedirectToWalletList(walletId);
                     case "sign":
                         if (!(await authorizationService.AuthorizeAsync(User, walletId.StoreId, WalletPolicies.CanSignWalletTransactions)).Succeeded)
@@ -587,10 +591,9 @@ namespace BTCPayServer.Controllers
 
         internal sealed class WalletTransactionsFilter
         {
-            public SearchString Search { get; init; } = new(string.Empty);
+            public required SearchString Search { get; init; }
             public string SearchTerm { get; init; } = string.Empty;
             public string SearchText { get; init; } = string.Empty;
-            public string SearchInputText { get; init; } = string.Empty;
             public string TextSearch { get; init; } = string.Empty;
             public DateTimeOffset? StartDate { get; init; }
             public DateTimeOffset? EndDate { get; init; }
@@ -601,21 +604,9 @@ namespace BTCPayServer.Controllers
             public bool HasFilters => !string.IsNullOrWhiteSpace(SearchText) || StartDate is not null || EndDate is not null || HasLabelFilter || Positive is not null;
         }
 
-        internal static WalletTransactionsFilter BuildWalletTransactionsFilter(string? searchTerm, string? searchText, string? labelFilter, int timezoneOffset)
+        internal static WalletTransactionsFilter BuildWalletTransactionsFilter(SearchString search)
         {
-            var combinedSearchTerm = string.IsNullOrEmpty(searchText) ? searchTerm : $"{searchText},{searchTerm}";
-            var search = new SearchString(combinedSearchTerm, timezoneOffset);
-            var normalizedSearchTerm = search.ToString();
-            if (string.IsNullOrWhiteSpace(normalizedSearchTerm) || normalizedSearchTerm == " ")
-            {
-                search = new SearchString(string.Empty, timezoneOffset);
-            }
             var labelFilters = new List<string>(search.GetFilterArray("label") ?? Array.Empty<string>());
-            if (!string.IsNullOrWhiteSpace(labelFilter))
-            {
-                labelFilters.Add(labelFilter);
-            }
-
             var includeNoLabel = search.GetFilterBool("nolabel") is true;
             labelFilters = labelFilters
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -638,15 +629,15 @@ namespace BTCPayServer.Controllers
                 }
             }
 
+            var period = search.GetDateRange(TimeZoneInfo.Utc);
             return new WalletTransactionsFilter
             {
                 Search = search,
-                SearchTerm = search.WithoutSearchText(),
+                SearchTerm = search.ToString(SearchStringFormat.OnlyUIFilters),
                 SearchText = textSearch,
-                SearchInputText = textSearch,
                 TextSearch = textSearch,
-                StartDate = search.GetFilterDate("startdate", timezoneOffset),
-                EndDate = search.GetFilterDate("enddate", timezoneOffset),
+                StartDate = period.StartDate,
+                EndDate = period.EndDate,
                 LabelFilters = labelFilters,
                 IncludeNoLabel = includeNoLabel,
                 Positive = positive
@@ -722,52 +713,46 @@ namespace BTCPayServer.Controllers
         public async Task<IActionResult> WalletTransactions(
             [ModelBinder(typeof(WalletIdModelBinder))]
             WalletId walletId,
-            string? labelFilter = null,
             bool loadTransactions = false,
             ListTransactionsViewModel? model = null,
             CancellationToken cancellationToken = default
         )
         {
-            model = this.ParseListQuery(model ?? new ListTransactionsViewModel());
+            model ??= new();
             var paymentMethod = GetDerivationSchemeSettings(walletId);
             if (paymentMethod == null)
                 return NotFound();
             var network = handlers.GetBitcoinHandler(walletId.CryptoCode).Network;
             var wallet = walletProvider.GetWallet(network);
-            var effectiveTimezoneOffset = model.TimezoneOffset ?? 0;
-            var filter = BuildWalletTransactionsFilter(model.SearchTerm, model.SearchText, labelFilter, effectiveTimezoneOffset);
+
+            var fs = model.GetSearch();
+            if (model.FilterCommand is not null)
+                return model.Redirect(Request);
+            var filter = BuildWalletTransactionsFilter(fs);
 
             var filterAtSource = !filter.HasFilters;
             var requiresMetadataFiltering = RequiresWalletTransactionMetadataFiltering(filter);
-            model.Search = filter.Search;
             model.SearchText = filter.SearchText;
-            model.SearchInputText = filter.SearchInputText;
             model.SearchTerm = filter.SearchTerm;
-            model.TimezoneOffset = effectiveTimezoneOffset;
-            model.HasFilters = filter.HasFilters || !string.IsNullOrWhiteSpace(labelFilter);
+            model.HasFilters = filter.HasFilters;
             model.PaginationQuery = new Dictionary<string, object>
             {
                 { "searchTerm", filter.SearchTerm },
-                { "searchText", filter.SearchText },
-                { "timezoneOffset", effectiveTimezoneOffset }
+                { "searchText", filter.SearchText }
             };
-            if (!string.IsNullOrEmpty(labelFilter))
-                model.PaginationQuery.Add("labelFilter", labelFilter);
 
             model.PendingTransactions = await pendingTransactionService.GetPendingTransactions(walletId.CryptoCode, walletId.StoreId);
             model.Rates = GetCurrentStore().GetStoreBlob().GetTrackedRates().ToList();
 
-            const int maxVisibleLabels = 20;
             var labelsWithUsage = await WalletRepository.GetWalletLabelsByLinkedTypeWithUsage(walletId, WalletObjectData.Types.Tx, includeUnusedLabels: true);
             model.Labels.AddRange(labelsWithUsage
-                .Select(c => (c.Label, c.Color, ColorPalette.Default.TextColor(c.Color), c.UsageCount)));
-            model.PopularLabels = labelsWithUsage
-                .OrderByDescending(c => c.UsageCount)
-                .ThenBy(c => c.Label, StringComparer.OrdinalIgnoreCase)
-                .Take(maxVisibleLabels)
-                .OrderBy(c => c.Label, StringComparer.OrdinalIgnoreCase)
-                .Select(c => (c.Label, c.Color, ColorPalette.Default.TextColor(c.Color), c.UsageCount))
-                .ToList();
+                .Select(c => new LabelSelectorItemViewModel()
+                {
+                    Text = c.Label,
+                    Color = c.Color,
+                    TextColor = ColorPalette.Default.TextColor(c.Color),
+                    UsageCount = c.UsageCount
+                }));
 
             IList<TransactionHistoryLine>? transactions = null;
             Dictionary<string, WalletTransactionInfo>? walletTransactionsInfo = null;
@@ -870,6 +855,7 @@ namespace BTCPayServer.Controllers
             model.CryptoCode = walletId.CryptoCode;
 
             //If ajax call then load the partial view
+            ViewData.SetPageTimeZone(fs);
             return Request.Headers["X-Requested-With"] == "XMLHttpRequest"
                 ? PartialView("_WalletTransactionsList", model)
                 : View(model);
@@ -900,15 +886,7 @@ namespace BTCPayServer.Controllers
                 return NotFound();
             var store = GetCurrentStore();
             var address = (await walletReceiveService.GetOrGenerate(walletId)).Address;
-            var allowedPayjoin = paymentMethod.IsHotWallet && store.GetStoreBlob().PayJoinEnabled;
             var bip21 = network.GenerateBIP21(address?.ToString(), null);
-            if (allowedPayjoin)
-            {
-                var endpoint = Url.ActionAbsolute(Request, nameof(PayJoinEndpointController.Submit), "PayJoinEndpoint",
-                        new { cryptoCode = walletId.CryptoCode }).ToString();
-                bip21.QueryParams.Add(PayjoinClient.BIP21EndpointKey, endpoint);
-            }
-
             string[]? labels = null;
             if (address is not null)
             {
@@ -1215,6 +1193,9 @@ namespace BTCPayServer.Controllers
 
             if (required is not null && !(await authorizationService.AuthorizeAsync(User, walletId.StoreId, required)).Succeeded)
                 return Forbid();
+            // Scheduling creates pre-approved payouts.
+            if (command == "schedule" && !(await authorizationService.AuthorizeAsync(User, walletId.StoreId, Policies.CanCreatePullPayments)).Succeeded)
+                return Forbid();
             var store = await Repository.FindStore(walletId.StoreId);
             if (store == null)
                 return NotFound();
@@ -1503,7 +1484,6 @@ namespace BTCPayServer.Controllers
 
             var signingContext = new SigningContextModel
             {
-                PayJoinBIP21 = vm.PayJoinBIP21,
                 EnforceLowR = psbtResponse.Suggestions?.ShouldEnforceLowR,
                 ChangeAddress = psbtResponse.ChangeAddress?.ToString(),
                 PSBT = psbt.ToHex(),
@@ -1515,7 +1495,7 @@ namespace BTCPayServer.Controllers
             switch (command)
             {
                 case "createpending":
-                    await pendingTransactionService.CreatePendingTransaction(walletId.StoreId, walletId.CryptoCode, psbt, Request.GetRequestBaseUrl());
+                    await pendingTransactionService.CreatePendingTransaction(walletId.StoreId, walletId.CryptoCode, psbt, callbackGenerator.GetRequestBaseUrl());
                     return RedirectToAction(nameof(WalletTransactions), new { walletId = walletId.ToString() });
                 case "sign":
                     return await WalletSign(walletId, new WalletPSBTViewModel
@@ -1581,9 +1561,6 @@ namespace BTCPayServer.Controllers
                             });
                     }
                 }
-
-                if (uriBuilder.TryGetPayjoinEndpoint(out _))
-                    vm.PayJoinBIP21 = uriBuilder.ToString();
             }
             catch
             {
@@ -1677,13 +1654,6 @@ namespace BTCPayServer.Controllers
                 }
             };
             AddSigningContext(redirectVm, vm.SigningContext);
-            if (!string.IsNullOrEmpty(vm.SigningContext.OriginalPSBT) &&
-                !string.IsNullOrEmpty(vm.SigningContext.PSBT))
-            {
-                //if a hw device signed a payjoin, we want it broadcast instantly
-                redirectVm.FormParameters.Remove("command");
-                redirectVm.FormParameters.Add("command", "broadcast");
-            }
             if (vm.ReturnUrl != null)
             {
                 redirectVm.FormParameters.Add("returnUrl", vm.ReturnUrl);
@@ -1700,8 +1670,6 @@ namespace BTCPayServer.Controllers
             if (signingContext is null)
                 return;
             redirectVm.FormParameters.Add("SigningContext.PSBT", signingContext.PSBT);
-            redirectVm.FormParameters.Add("SigningContext.OriginalPSBT", signingContext.OriginalPSBT);
-            redirectVm.FormParameters.Add("SigningContext.PayJoinBIP21", signingContext.PayJoinBIP21);
             redirectVm.FormParameters.Add("SigningContext.EnforceLowR",
                 signingContext.EnforceLowR?.ToString(CultureInfo.InvariantCulture));
             redirectVm.FormParameters.Add("SigningContext.ChangeAddress", signingContext.ChangeAddress);
@@ -1731,8 +1699,18 @@ namespace BTCPayServer.Controllers
 
         [HttpGet("{walletId}/psbt/seed")]
         [Authorize(Policy = WalletPolicies.CanSignWalletTransactions, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
-        public async Task<IActionResult> SignWithSeed([ModelBinder(typeof(WalletIdModelBinder))] WalletId walletId,
+        public IActionResult SignWithSeed([ModelBinder(typeof(WalletIdModelBinder))] WalletId walletId,
             SigningContextModel signingContext, string? returnUrl, string? backUrl)
+        {
+            signingContext = new SigningContextModel
+            {
+                PSBT = signingContext.PSBT,
+                EnforceLowR = signingContext.EnforceLowR
+            };
+            return ViewSignWithSeed(signingContext, returnUrl, backUrl);
+        }
+
+        private IActionResult ViewSignWithSeed(SigningContextModel signingContext, string? returnUrl, string? backUrl)
         {
             return View(nameof(SignWithSeed), new SignWithSeedViewModel
             {
@@ -2094,10 +2072,8 @@ namespace BTCPayServer.Controllers
         public async Task<IActionResult> Export(
             [ModelBinder(typeof(WalletIdModelBinder))] WalletId walletId,
             string format,
-            string? labelFilter = null,
             string? searchTerm = null,
             string? searchText = null,
-            int? timezoneOffset = null,
             CancellationToken cancellationToken = default)
         {
             var paymentMethod = GetDerivationSchemeSettings(walletId);
@@ -2106,12 +2082,13 @@ namespace BTCPayServer.Controllers
 
             var network = handlers.GetBitcoinHandler(walletId.CryptoCode).Network;
             var wallet = walletProvider.GetWallet(network);
-            var effectiveTimezoneOffset = timezoneOffset ?? 0;
-            var filter = BuildWalletTransactionsFilter(searchTerm, searchText, labelFilter, effectiveTimezoneOffset);
+
+            var fs = SearchString.Combine([searchTerm, searchText]);
+            var filter = BuildWalletTransactionsFilter(fs);
             var requiresMetadataFiltering = RequiresWalletTransactionMetadataFiltering(filter);
 
             var input = await wallet.FetchTransactionHistory(paymentMethod.AccountDerivation, cancellationToken: cancellationToken);
-            if (filter.HasFilters || !string.IsNullOrWhiteSpace(labelFilter))
+            if (filter.HasFilters)
             {
                 input = input
                     .Where(tx => MatchesWalletTransactionBasicFilter(tx, filter, network))
@@ -2289,6 +2266,46 @@ namespace BTCPayServer.Controllers
                 TempData[WellKnownTempData.ErrorMessage] = StringLocalizer["The label could not be renamed."].Value;
             }
 
+            return RedirectToAction(nameof(WalletLabels), new { walletId });
+        }
+
+        const int MaxLabelImportSize = 1_000_000;
+        [HttpPost("{walletId}/labels/import")]
+        [Authorize(Policy = WalletPolicies.CanManageWalletTransactions, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+        public async Task<IActionResult> ImportWalletLabels(
+            [ModelBinder(typeof(WalletIdModelBinder))]
+            WalletId walletId, IFormFile? file)
+        {
+            if (file is null || file.Length == 0)
+            {
+                TempData[WellKnownTempData.ErrorMessage] = StringLocalizer["Please select a BIP-329 file to import."].Value;
+                return RedirectToAction(nameof(WalletLabels), new { walletId });
+            }
+
+            if (file.Length > MaxLabelImportSize)
+            {
+                TempData[WellKnownTempData.ErrorMessage] = StringLocalizer["The import file is too big (1 MB maximum)."].Value;
+                return RedirectToAction(nameof(WalletLabels), new { walletId });
+            }
+
+            var network = handlers.GetBitcoinHandler(walletId.CryptoCode).Network;
+            using var reader = new StreamReader(file.OpenReadStream());
+            var import = await Bip329Import.Parse(reader, network.NBitcoinNetwork);
+            if (import.Labels.Count == 0)
+            {
+                TempData[WellKnownTempData.ErrorMessage] = StringLocalizer["No labels could be imported from this file. Expected BIP-329 format: one JSON object per line."].Value;
+                return RedirectToAction(nameof(WalletLabels), new { walletId });
+            }
+
+            var reqs = import.Labels
+                .GroupBy(l => (l.ObjectType, l.ObjectId))
+                .Select(g => (new WalletObjectId(walletId, g.Key.ObjectType, g.Key.ObjectId), g.Select(l => l.Label).ToArray()))
+                .ToArray();
+            await WalletRepository.AddWalletObjectLabels(reqs);
+
+            TempData[WellKnownTempData.SuccessMessage] = import.SkippedLines == 0
+                ? StringLocalizer["Imported {0} label(s).", import.Labels.Count].Value
+                : StringLocalizer["Imported {0} label(s), skipped {1} line(s).", import.Labels.Count, import.SkippedLines].Value;
             return RedirectToAction(nameof(WalletLabels), new { walletId });
         }
 

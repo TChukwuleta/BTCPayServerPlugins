@@ -23,11 +23,9 @@ namespace BTCPayServer.Data
             public const string Tx = "tx";
             public const string CPFP = "CPFP";
             public const string RBF = "RBF";
-            public const string Payjoin = "payjoin";
             public const string Invoice = "invoice";
             public const string PaymentRequest = "payment-request";
             public const string App = "app";
-            public const string PayjoinExposed = "pj-exposed";
             public const string Payout = "payout";
             public const string PullPayment = "pull-payment";
             public const string Address = "address";
@@ -38,7 +36,7 @@ namespace BTCPayServer.Data
         public string Id { get; set; }
         public string Data { get; set; }
 #nullable enable
-        public JObject? GetData() => Data is null ? null : JObject.Parse(Data);
+        public JObject? GetData() => Data is null ? null : JsonParser.ParseObject(Data);
 #nullable restore
         public List<WalletObjectLinkData> Bs { get; set; }
         public List<WalletObjectLinkData> As { get; set; }
@@ -49,7 +47,7 @@ namespace BTCPayServer.Data
 
         public IEnumerable<(string type, string id, JObject? linkdata, JObject? objectdata)> GetLinks()
         {
-            static JObject? AsJObj(string? data) => data is null ? null : JObject.Parse(data);
+            static JObject? AsJObj(string? data) => data is null ? null : JsonParser.ParseObject(data);
             if (Bs is not null)
                 foreach (var c in Bs)
                 {

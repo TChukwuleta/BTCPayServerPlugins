@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using System.Linq;
+using BTCPayServer.Data;
 using BTCPayServer.Services.Apps;
 using BTCPayServer.Validation;
 using Microsoft.AspNetCore.Http;
@@ -16,8 +17,8 @@ namespace BTCPayServer.Plugins.Crowdfund.Models
         public string StoreDefaultCurrency { get; set; }
 
         [Required]
-        [MaxLength(50)]
-        [MinLength(1)]
+        [MaxLength(AppData.MaxNameLength)]
+        [MinLength(AppData.MinNameLength)]
         [Display(Name = "App Name")]
         public string AppName { get; set; }
 
@@ -28,8 +29,6 @@ namespace BTCPayServer.Plugins.Crowdfund.Models
 
         public string Tagline { get; set; }
 
-
-        public string Language { get; set; }
 
         [Display(Name = "HTML Meta Tags")]
         public string HtmlMetaTags{ get; set; }
@@ -60,13 +59,6 @@ namespace BTCPayServer.Plugins.Crowdfund.Models
         [Required]
         [Display(Name = "Enable sounds on new payments")]
         public bool SoundsEnabled { get; set; }
-
-        [Required]
-        [Display(Name = "Enable Disqus Comments")]
-        public bool DisqusEnabled { get; set; }
-
-        [Display(Name = "Disqus Shortname")]
-        public string DisqusShortname { get; set; }
 
         [Display(Name = "Start date")]
         public DateTime? StartDate { get; set; }

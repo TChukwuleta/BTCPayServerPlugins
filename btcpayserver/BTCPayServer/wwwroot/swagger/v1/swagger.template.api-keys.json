@@ -1,6 +1,6 @@
 {
     "paths": {
-        "/api/v1/api-keys/{apikey}": {
+        "/api/v1/api-keys/{apiKeyId}": {
             "delete": {
                 "operationId": "ApiKeys_DeleteApiKey",
                 "tags": [
@@ -10,10 +10,10 @@
                 "description": "Revoke the current API key so that it cannot be used anymore",
                 "parameters": [
                     {
-                        "name": "apikey",
+                        "name": "apiKeyId",
                         "in": "path",
                         "required": true,
-                        "description": "The API Key to revoke",
+                        "description": "The ID of the API Key to revoke",
                         "schema": {
                             "type": "string"
                         }
@@ -22,6 +22,9 @@
                 "responses": {
                     "200": {
                         "description": "The key has been deleted"
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/ApiKeyAuthenticationFailed"
                     },
                     "404": {
                         "description": "The key is not found for this user"
@@ -37,23 +40,22 @@
                 ]
             }
         },
-        "/api/v1/users/{idOrEmail}/api-keys/{apikey}": {
+        "/api/v1/api-keys/users/{idOrEmail}/{apiKeyId}": {
             "delete": {
                 "operationId": "ApiKeys_DeleteUserApiKey",
                 "tags": [
                     "API Keys"
                 ],
-                "summary": "Revoke an API Key of target user",
-                "description": "Revoke the API key of a target user so that it cannot be used anymore",
+                "summary": "Revoke a user's API key",
                 "parameters": [
                     {
                         "$ref": "#/components/parameters/UserIdOrEmail"
                     },
                     {
-                        "name": "apikey",
+                        "name": "apiKeyId",
                         "in": "path",
                         "required": true,
-                        "description": "The API Key to revoke",
+                        "description": "The ID of the API Key to revoke",
                         "schema": {
                             "type": "string"
                         }
@@ -63,6 +65,9 @@
                     "200": {
                         "description": "The key has been deleted"
                     },
+                    "401": {
+                        "$ref": "#/components/responses/ApiKeyAuthenticationFailed"
+                    },
                     "404": {
                         "description": "The key is not found for this user"
                     }
@@ -70,7 +75,7 @@
                 "security": [
                     {
                         "API_Key": [
-                            "unrestricted"
+                            "btcpay.server.canmanageusers"
                         ],
                         "Basic": []
                     }
@@ -97,7 +102,7 @@
                         }
                     },
                     "401": {
-                        "description": "Missing authorization",
+                        "description": "Missing or invalid API key, including a request denied by its path policy.",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -135,7 +140,7 @@
                         }
                     },
                     "401": {
-                        "description": "Missing authorization",
+                        "description": "Missing or invalid API key, including a request denied by its path policy.",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -159,8 +164,17 @@
                     "API Keys"
                 ],
                 "summary": "Create a new API Key",
-                "description": "Create a new API Key",
                 "responses": {
+                    "422": {
+                        "description": "Invalid request",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/ValidationProblemDetails"
+                                }
+                            }
+                        }
+                    },
                     "200": {
                         "description": "Information about the new API key",
                         "content": {
@@ -172,7 +186,7 @@
                         }
                     },
                     "401": {
-                        "description": "Missing authorization",
+                        "description": "Missing or invalid API key, including a request denied by its path policy.",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -204,6 +218,15 @@
                                         "type": "string",
                                         "description": "The label of the new API Key",
                                         "nullable": true
+                                    },
+                                    "expiresAt": {
+                                        "type": "integer",
+                                        "format": "int64",
+                                        "description": "Expiration time in Unix seconds, or null for no expiration.",
+                                        "nullable": true
+                                    },
+                                    "pathPolicy": {
+                                        "$ref": "#/components/schemas/ApiKeyPathPolicy"
                                     },
                                     "permissions": {
                                         "type": "array",
@@ -228,20 +251,29 @@
                 ]
             }
         },
-        "/api/v1/users/{idOrEmail}/api-keys": {
+        "/api/v1/api-keys/users/{idOrEmail}": {
             "post": {
                 "operationId": "ApiKeys_CreateUserApiKey",
                 "tags": [
                     "API Keys"
                 ],
                 "summary": "Create a new API Key for a user",
-                "description": "Create a new API Key for a user",
                 "parameters": [
                     {
                         "$ref": "#/components/parameters/UserIdOrEmail"
                     }
                 ],
                 "responses": {
+                    "422": {
+                        "description": "Invalid request",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/ValidationProblemDetails"
+                                }
+                            }
+                        }
+                    },
                     "200": {
                         "description": "Information about the new API key",
                         "content": {
@@ -253,7 +285,7 @@
                         }
                     },
                     "401": {
-                        "description": "Missing authorization",
+                        "description": "Missing or invalid API key, including a request denied by its path policy.",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -286,6 +318,15 @@
                                         "description": "The label of the new API Key",
                                         "nullable": true
                                     },
+                                    "expiresAt": {
+                                        "type": "integer",
+                                        "format": "int64",
+                                        "description": "Expiration time in Unix seconds, or null for no expiration.",
+                                        "nullable": true
+                                    },
+                                    "pathPolicy": {
+                                        "$ref": "#/components/schemas/ApiKeyPathPolicy"
+                                    },
                                     "permissions": {
                                         "type": "array",
                                         "description": "The permissions granted to this API Key (See API Key Authentication)",
@@ -302,7 +343,7 @@
                 "security": [
                     {
                         "API_Key": [
-                            "btcpay.server.canmanageusers"
+                            "btcpay.server.canmodifyserversettings"
                         ],
                         "Basic": []
                     }
@@ -311,11 +352,34 @@
         }
     },
     "components": {
+        "responses": {
+            "ApiKeyAuthenticationFailed": {
+                "description": "Missing or invalid API key, including a request denied by its path policy.",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "$ref": "#/components/schemas/ProblemDetails"
+                        }
+                    }
+                }
+            }
+        },
         "schemas": {
+            "ApiKeyPathPolicy": {
+                "type": "string",
+                "nullable": true,
+                "description": "Optional additional request restrictions. Blank or null means no path restriction. Each line is ALLOW or DENY, comma-separated uppercase HTTP methods (or *), and an application-relative path. The first matching rule wins; the required final line is DEFAULT ALLOW or DEFAULT DENY. Paths exclude query strings and deployment prefixes, ignore case and one trailing slash, and support whole-segment * and terminal /** (including the base path). Invalid policies reject creation with line-specific errors. A denied path fails API-key authentication with HTTP 401 and code unauthenticated, including self-inspection and self-revocation. Anonymous access and independent cookie authentication remain available. Policies do not grant permissions and are not inherited by keys created using this key.",
+                "example": "ALLOW GET /api/v1/stores/*/invoices\nALLOW GET /api/v1/invoices/*\nDEFAULT DENY"
+            },
             "ApiKeyData": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "The ID of the API Key, used to revoke it without sending the secret",
+                        "nullable": false
+                    },
                     "apiKey": {
                         "type": "string",
                         "description": "The API Key to use for API Key Authentication",
@@ -325,6 +389,22 @@
                         "type": "string",
                         "description": "The label given by the user to this API Key",
                         "nullable": false
+                    },
+                    "created": {
+                        "type": "integer",
+                        "format": "unix-time",
+                        "description": "Timestamp when the API Key was created. (null if created before 2.4.4)",
+                        "example": 1710598234,
+                        "nullable": true
+                    },
+                    "expiresAt": {
+                        "type": "integer",
+                        "format": "int64",
+                        "description": "Expiration time in Unix seconds, or null for no expiration.",
+                        "nullable": true
+                    },
+                    "pathPolicy": {
+                        "$ref": "#/components/schemas/ApiKeyPathPolicy"
                     },
                     "permissions": {
                         "type": "array",

@@ -24,7 +24,6 @@ namespace BTCPayServer.Models.InvoicingModels
         public bool Replaced { get; set; }
         public BitcoinLikePaymentData CryptoPaymentData { get; set; }
         public decimal Value { get; set; }
-        public string AdditionalInformation { get; set; }
         public decimal NetworkFee { get; set; }
         public string PaymentProof { get; set; }
         public string Currency { get; set; }
@@ -115,6 +114,7 @@ namespace BTCPayServer.Models.InvoicingModels
         }
 
         public string RedirectUrl { get; set; }
+        public string OrderUrl { get; set; }
         public string Fiat
         {
             get;
@@ -123,12 +123,12 @@ namespace BTCPayServer.Models.InvoicingModels
         public InvoiceMetadata TypedMetadata { get; set; }
         public DateTimeOffset MonitoringDate { get; internal set; }
         public InvoiceEventData[] Events { get; internal set; }
-        public string NotificationEmail { get; internal set; }
         public Dictionary<string, object> Metadata { get; set; }
         public Dictionary<string, object> ReceiptData { get; set; }
         public Dictionary<string, object> AdditionalData { get; set; }
         public List<PaymentEntity> Payments { get; set; }
         public bool Archived { get; set; }
+        public string Comment { get; set; }
         public bool CanRefund { get; set; }
         public bool ShowCheckout { get; set; }
         public List<RefundData> Refunds { get; set; }

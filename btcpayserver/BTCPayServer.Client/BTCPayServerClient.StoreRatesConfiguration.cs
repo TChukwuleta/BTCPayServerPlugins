@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Net.Http;
 using System.Threading;
@@ -14,17 +15,12 @@ public partial class BTCPayServerClient
         return await SendHttpRequest<StoreRateConfiguration>(path, null, HttpMethod.Get, token);
     }
 
-    private string GetRateConfigPath(string storeId, bool? fallback)
-    => fallback switch
-    {
-        null => $"api/v1/stores/{storeId}/rates/configuration",
-        true => $"api/v1/stores/{storeId}/rates/configuration/fallback",
-        false => $"api/v1/stores/{storeId}/rates/configuration/primary",
-    };
+    private FormattableString GetRateConfigPath(string storeId, bool? fallback)
+    => $"api/v1/stores/{storeId}/rates/configuration/{(fallback is true ? "fallback" : "primary")}";
 
     public virtual async Task<List<RateSource>> GetRateSources(CancellationToken token = default)
     {
-        return await SendHttpRequest<List<RateSource>>("misc/rate-sources", null, HttpMethod.Get, token);
+        return await SendHttpRequest<List<RateSource>>($"misc/rate-sources", null, HttpMethod.Get, token);
     }
 
     public virtual async Task<StoreRateConfiguration> UpdateStoreRateConfiguration(string storeId, StoreRateConfiguration request, bool? fallback = null, CancellationToken token = default)

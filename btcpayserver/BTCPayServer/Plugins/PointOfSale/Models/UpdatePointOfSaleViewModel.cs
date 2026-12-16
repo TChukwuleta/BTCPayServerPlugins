@@ -1,5 +1,7 @@
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
+using BTCPayServer.Data;
+using BTCPayServer.Services.Apps;
 using BTCPayServer.Validation;
 using Microsoft.AspNetCore.Mvc.Rendering;
 
@@ -12,8 +14,8 @@ namespace BTCPayServer.Plugins.PointOfSale.Models
         public string StoreDefaultCurrency { get; set; }
 
         [Required]
-        [MaxLength(50)]
-        [MinLength(1)]
+        [MaxLength(AppData.MaxNameLength)]
+        [MinLength(AppData.MinNameLength)]
         [Display(Name = "App Name")]
         public string AppName { get; set; }
 
@@ -64,11 +66,11 @@ namespace BTCPayServer.Plugins.PointOfSale.Models
         public string RedirectUrl { get; set; }
 
         [Required]
-        [MaxLength(30)]
+        [MaxLength(PointOfSaleSettings.MaxButtonTextLength)]
         [Display(Name = "Text to display on each button for items with a specific price")]
         public string ButtonText { get; set; }
         [Required]
-        [MaxLength(30)]
+        [MaxLength(PointOfSaleSettings.MaxButtonTextLength)]
         [Display(Name = "Text to display on buttons allowing the user to enter a custom amount")]
         public string CustomButtonText { get; set; }
         [Required]
@@ -94,9 +96,6 @@ namespace BTCPayServer.Plugins.PointOfSale.Models
                 new() { Text = "No", Value = "false" },
                 new() { Text = "Use Store Settings", Value = "" }
             }, nameof(SelectListItem.Value), nameof(SelectListItem.Text), RedirectAutomatically);
-
-        [Display(Name = "HTML Lang")]
-        public string HtmlLang { get; set; }
 
         [Display(Name = "HTML Meta Tags")]
         public string HtmlMetaTags{ get; set; }

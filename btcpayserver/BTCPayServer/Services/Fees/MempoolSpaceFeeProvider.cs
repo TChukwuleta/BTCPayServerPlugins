@@ -17,8 +17,8 @@ public class MempoolSpaceFeeProvider(
 {
     private readonly string _explorerLink = testnet switch
     {
-        true => "https://mempool.space/testnet/api/v1/fees/recommended",
-        false => "https://mempool.space/api/v1/fees/recommended"
+        true => "https://mempool.space/testnet/api/v1/fees/precise",
+        false => "https://mempool.space/api/v1/fees/precise"
     };
 
     public async Task<FeeRate> GetFeeRateAsync(int blockTarget = 20)
@@ -47,17 +47,8 @@ public class MempoolSpaceFeeProvider(
     }
 
     private readonly TimeSpan _expiration = TimeSpan.FromMinutes(25);
-    public async Task RefreshCache()
-    {
-        var rate = await GetFeeRatesCore();
-        memoryCache.Set(cacheKey, rate, _expiration);
-    }
-
-    public bool CachedOnly { get; set; }
     internal async Task<BlockFeeRate[]> GetFeeRatesAsync()
     {
-        if (CachedOnly)
-            return memoryCache.Get(cacheKey) as BlockFeeRate[] ?? throw new InvalidOperationException("Fee rates unavailable");
         try
         {
             return  (await  memoryCache.GetOrCreateAsync(cacheKey, async entry =>

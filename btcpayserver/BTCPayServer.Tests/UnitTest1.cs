@@ -18,6 +18,8 @@ using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Configuration;
 using BTCPayServer.Controllers;
+using BTCPayServer.Controllers.GreenField;
+using BTCPayServer.Controllers.Greenfield;
 using BTCPayServer.Data;
 using BTCPayServer.Events;
 using BTCPayServer.Fido2;
@@ -35,7 +37,6 @@ using BTCPayServer.Models.StoreViewModels;
 using BTCPayServer.Plugins.Wallets.Views.ViewModels;
 using BTCPayServer.Payments;
 using BTCPayServer.Payments.Bitcoin;
-using BTCPayServer.Payments.PayJoin.Sender;
 using BTCPayServer.Plugins.Bitpay.Controllers;
 using BTCPayServer.Plugins.PointOfSale;
 using BTCPayServer.Plugins.PointOfSale.Controllers;
@@ -45,9 +46,7 @@ using BTCPayServer.Services.Apps;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Labels;
 using BTCPayServer.Services.Notifications;
-using BTCPayServer.Storage.Models;
-using BTCPayServer.Storage.Services.Providers.FileSystemStorage.Configuration;
-using BTCPayServer.Storage.ViewModels;
+using BTCPayServer.Storage.Services;
 using Fido2NetLib;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -140,7 +139,7 @@ namespace BTCPayServer.Tests
             var acc = tester.NewAccount();
 
             var sresp = Assert
-                .IsType<JsonResult>(await tester.PayTester.GetController<UIHomeController>(acc.UserId, acc.StoreId)
+                .IsType<JsonResult>(await tester.PayTester.GetController<GreenfieldMiscController>(acc.UserId, acc.StoreId)
                     .Swagger(tester.PayTester.GetService<IEnumerable<ISwaggerProvider>>())).Value.ToJson();
             JObject swagger = JObject.Parse(sresp);
             var schema = JSchema.Parse(File.ReadAllText(TestUtils.GetTestDataFullPath("OpenAPI-Specification-schema.json")));
@@ -175,7 +174,7 @@ namespace BTCPayServer.Tests
             TestLogs.LogInformation(description);
 
             var sresp = Assert
-                .IsType<JsonResult>(await tester.PayTester.GetController<UIHomeController>(acc.UserId, acc.StoreId)
+                .IsType<JsonResult>(await tester.PayTester.GetController<GreenfieldMiscController>(acc.UserId, acc.StoreId)
                     .Swagger(tester.PayTester.GetService<IEnumerable<ISwaggerProvider>>())).Value.ToJson();
 
             JObject json = JObject.Parse(sresp);
@@ -226,8 +225,8 @@ namespace BTCPayServer.Tests
 
             var urlBlacklist = new string[]
             {
-                "https://www.btse.com", // not allowing to be hit from circleci
-                "https://www.bitpay.com", // not allowing to be hit from circleci
+                "https://www.btse.com", // not allowing to be hit from CI
+                "https://www.bitpay.com", // not allowing to be hit from CI
                 "https://support.bitpay.com"
             };
 
@@ -333,7 +332,7 @@ namespace BTCPayServer.Tests
             using var tester = CreateServerTester();
             await tester.StartAsync();
             var httpFactory = tester.PayTester.GetService<IHttpClientFactory>();
-            var client = httpFactory.CreateClient(PayjoinServerCommunicator.PayjoinOnionNamedClient);
+            var client = httpFactory.CreateClient(LightningClientFactoryService.OnionNamedClient);
             Assert.NotNull(client);
 
             TestLogs.LogInformation("Querying an clearnet site over tor");
@@ -356,7 +355,7 @@ namespace BTCPayServer.Tests
             client.Dispose();
 
             TestLogs.LogInformation("...three times, but with a new httpclient");
-            client = httpFactory.CreateClient(PayjoinServerCommunicator.PayjoinOnionNamedClient);
+            client = httpFactory.CreateClient(LightningClientFactoryService.OnionNamedClient);
             response = await client.GetAsync("http://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion/");
 
             TestLogs.LogInformation("Querying an onion address which can't be found");
@@ -527,9 +526,8 @@ namespace BTCPayServer.Tests
             });
 
             AssertSearchInvoice(acc, true, invoice.Id, null);
-            AssertSearchInvoice(acc, true, invoice.Id, null, acc.StoreId);
             AssertSearchInvoice(acc, true, invoice.Id, $"storeid:{acc.StoreId}");
-            AssertSearchInvoice(acc, false, invoice.Id, "storeid:doesnotexist");
+            AssertSearchInvoice(acc, true, invoice.Id, "storeid:doesnotexist");
             AssertSearchInvoice(acc, true, invoice.Id, $"{invoice.Id}");
             AssertSearchInvoice(acc, true, invoice.Id, "exceptionstatus:paidPartial");
             AssertSearchInvoice(acc, false, invoice.Id, "exceptionstatus:paidOver");
@@ -538,9 +536,39 @@ namespace BTCPayServer.Tests
             AssertSearchInvoice(acc, true, invoice.Id, "status:settled,exceptionstatus:paidPartial");
             AssertSearchInvoice(acc, true, invoice.Id, "status:settled,status:invalid,exceptionstatus:paidPartial,exceptionstatus:paidOver");
 
+            var otherStore = tester.NewAccount();
+            await otherStore.GrantAccessAsync();
+            otherStore.RegisterDerivationScheme("BTC");
+            var otherInvoice = await otherStore.BitPay.CreateInvoiceAsync(
+                new Invoice { Price = 10, Currency = "USD" }, Facade.Merchant);
+            var storeRepository = tester.PayTester.GetService<StoreRepository>();
+            await storeRepository.AddOrUpdateStoreUser(otherStore.StoreId, acc.UserId,
+                new StoreRoleId("Multisigner Guest"));
+            var permissionService = tester.PayTester.GetService<PermissionService>();
+            var accessibleOtherStore = await storeRepository.FindStore(otherStore.StoreId, acc.UserId);
+            Assert.False(accessibleOtherStore.HasPolicy(acc.UserId, Policies.CanViewInvoices, permissionService));
+            AssertSearchInvoice(acc, false, otherInvoice.Id, $"storeid:{otherStore.StoreId}");
+
+            var invoiceController = acc.GetController<UIInvoiceController>();
+            var comment = "refunded manually from cashier wallet";
+            await invoiceController.Comment(invoice.Id, comment);
+
+            var listResult = await invoiceController.ListInvoices(acc.StoreId, new InvoicesModel());
+            var listModel = (InvoicesModel)((ViewResult)listResult).Model;
+            var listedInvoice = Assert.Single(listModel.Invoices, i => i.InvoiceId == invoice.Id);
+            Assert.Equal(comment, listedInvoice.Comment);
+
+            // The comment should be included in the invoices export/report
+            var invoicesReport = await GetReport(acc, viewName: "Invoices");
+            var reportInvoiceIdIndex = invoicesReport.GetIndex("InvoiceId");
+            var reportCommentIndex = invoicesReport.GetIndex("InvoiceComment");
+            Assert.Contains(invoicesReport.Data, d =>
+                d[reportInvoiceIdIndex].Value<string>() == invoice.Id &&
+                d[reportCommentIndex]?.Value<string>() == comment);
+
             var time = invoice.InvoiceTime;
             AssertSearchInvoice(acc, true, invoice.Id, $"startdate:{time.ToString("yyyy-MM-dd HH:mm:ss")}");
-            AssertSearchInvoice(acc, true, invoice.Id, $"enddate:{time.ToString().ToLowerInvariant()}");
+            AssertSearchInvoice(acc, true, invoice.Id, $"enddate:{time.ToString(CultureInfo.InvariantCulture).ToLowerInvariant()}");
             AssertSearchInvoice(acc, false, invoice.Id,
                 $"startdate:{time.AddSeconds(1).ToString("yyyy-MM-dd HH:mm:ss")}");
             AssertSearchInvoice(acc, false, invoice.Id,
@@ -604,11 +632,11 @@ namespace BTCPayServer.Tests
             response.EnsureSuccessStatusCode();
         }
 
-        private void AssertSearchInvoice(TestAccount acc, bool expected, string invoiceId, string filter, string storeId = null)
+        private void AssertSearchInvoice(TestAccount acc, bool expected, string invoiceId, string filter)
         {
             var result =
-                (InvoicesModel)((ViewResult)acc.GetController<UIInvoiceController>(storeId is not null)
-                    .ListInvoices(new InvoicesModel { SearchTerm = filter, StoreId = storeId }).Result).Model;
+                (InvoicesModel)((ViewResult)acc.GetController<UIInvoiceController>()
+                    .ListInvoices(acc.StoreId, new InvoicesModel { SearchTerm = filter }).Result).Model;
             Assert.Equal(expected, result.Invoices.Any(i => i.InvoiceId == invoiceId));
         }
 
@@ -791,14 +819,13 @@ namespace BTCPayServer.Tests
             await user.RegisterDerivationSchemeAsync("BTC");
 
             var invoice = await user.BitPay.CreateInvoiceAsync(new Invoice(0.01m, "BTC"));
-            await tester.WaitForEvent<InvoiceEvent>(async () =>
+            var paidInFull = await tester.WaitForEvent<InvoiceEvent>(async () =>
             {
                 await tester.ExplorerNode.SendToAddressAsync(
                     BitcoinAddress.Create(invoice.BitcoinAddress, Network.RegTest),
                     Money.Coins(0.01m));
-            });
-
-
+            }, evt => evt.InvoiceId == invoice.Id && evt.Name == InvoiceEvent.PaidInFull);
+            Assert.Equal(InvoiceStatus.New, paidInFull.PreviousStatus);
 
             var payments = Assert.IsType<InvoiceDetailsModel>(
                     Assert.IsType<ViewResult>(await user.GetController<UIInvoiceController>().Invoice(invoice.Id)).Model)
@@ -1111,7 +1138,7 @@ namespace BTCPayServer.Tests
         }
 
         [Fact]
-        [Trait("FastTest", "FastTest")]
+        [Trait("Fast", "Fast")]
         public void TestMailTemplate()
         {
             var template = new TextTemplate("Hello mister {Name.Firstname} {Name.Lastname} !");
@@ -1209,6 +1236,36 @@ namespace BTCPayServer.Tests
             template = new TextTemplate("Hello mister {Name.NameInner.Ogg} {Name.NameInner.Ogg2} !");
             result = template.Render(model);
             Assert.Equal("Hello mister 2 3 !", result);
+
+            template = new TextTemplate("{0} or {Price} in {Currency} {Currency[}")
+            {
+                NotFoundReplacement = path => $"{{{path}}}",
+                ParsingErrorReplacement = path => $"{{{path}}}"
+            };
+            result = template.Render(new JObject
+            {
+                ["0"] = "$10",
+                ["Price"] = "$10"
+            });
+            Assert.Equal("$10 or $10 in {Currency} {Currency[}", result);
+
+            template = TextTemplate.CreateUrlTemplate("{Known} {Unknown} {Invalid[}");
+            result = template.Render(new JObject { ["Known"] = "hello world" });
+            Assert.Equal("hello%20world {Unknown} {Invalid[}", result);
+        }
+
+        [Fact]
+        [Trait("Fast", "Fast")]
+        public void UrlTemplateOutputIsBounded()
+        {
+            var template = TextTemplate.CreateUrlTemplate("{Value}");
+            Assert.Equal(TextTemplate.MaxUrlLength, template.MaxOutputLength);
+            Assert.Equal(new string('a', TextTemplate.MaxUrlLength),
+                template.Render(new JObject { ["Value"] = new string('a', TextTemplate.MaxUrlLength) }));
+            Assert.Empty(template.Render(new JObject { ["Value"] = new string('a', TextTemplate.MaxUrlLength + 1) }));
+
+            template = TextTemplate.CreateUrlTemplate(string.Concat(Enumerable.Repeat("{Value}", 100_000)));
+            Assert.Empty(template.Render(new JObject { ["Value"] = new string('%', 500) }));
         }
 
         [Fact]
@@ -1232,6 +1289,10 @@ namespace BTCPayServer.Tests
             Assert.Equal("EUR", invoice.Currency);
             Assert.Equal(InvoiceType.TopUp, invoice.Type);
 
+            var store = await client.GetStore(user.StoreId);
+            store.AllowZeroAmountInvoices = true;
+            await client.UpdateStore(store.Id, store);
+
             // with bitpay api
             var invoice2 = await user.BitPay.CreateInvoiceAsync(new Invoice());
             Assert.Equal("EUR", invoice2.Currency);
@@ -1248,6 +1309,80 @@ namespace BTCPayServer.Tests
             var walletController = user.GetController<UIWalletsController>();
             var walletSend = await walletController.WalletSend(new WalletId(user.StoreId, "BTC")).AssertViewModelAsync<WalletSendModel>();
             Assert.Equal("EUR", walletSend.Fiat);
+        }
+
+        [Fact]
+        [Trait("Lightning", "Lightning")]
+        [Trait("Integration", "Integration")]
+        public async Task CanCreateInvoiceWhenOnChainDestinationIsAlreadyTracked()
+        {
+            using var tester = CreateServerTester();
+            tester.ActivateLightning();
+            await tester.StartAsync();
+            var user = tester.NewAccount();
+            await user.GrantAccessAsync(true);
+            await user.RegisterDerivationSchemeAsync("BTC");
+            await user.RegisterLightningNodeAsync("BTC");
+
+            var client = await user.CreateClient();
+            var onChainPaymentMethod = PaymentTypes.CHAIN.GetPaymentMethodId("BTC").ToString();
+            var lightningPaymentMethod = PaymentTypes.LN.GetPaymentMethodId("BTC").ToString();
+
+            foreach (var lazy in new[] { true, false })
+            {
+                TestLogs.LogInformation($"Testing with lazy: {lazy}");
+                Task<BTCPayServer.Client.Models.InvoiceData> CreateInvoice()
+                {
+                    return client.CreateInvoice(user.StoreId, new CreateInvoiceRequest
+                    {
+                        Amount = 1m,
+                        Currency = "USD",
+                        Checkout = new CreateInvoiceRequest.CheckoutOptions
+                        {
+                            PaymentMethods = new[] { onChainPaymentMethod, lightningPaymentMethod },
+                            LazyPaymentMethods = lazy
+                        }
+                    });
+                }
+
+                var firstInvoice = await CreateInvoice();
+                if (lazy)
+                    await client.ActivateInvoicePaymentMethod(firstInvoice.Id, "BTC");
+                var firstPaymentMethods = await client.GetInvoicePaymentMethods(firstInvoice.Id);
+                Assert.Equal(
+                    new[] { onChainPaymentMethod, lightningPaymentMethod }.OrderBy(method => method),
+                    firstPaymentMethods.Select(method => method.PaymentMethodId).OrderBy(method => method));
+                var firstOnChainPaymentMethod = Assert.Single(firstPaymentMethods,
+                    method => method.PaymentMethodId == onChainPaymentMethod);
+                Assert.Single(firstPaymentMethods, method => method.PaymentMethodId == lightningPaymentMethod);
+
+                var keyPath = KeyPath.Parse(firstOnChainPaymentMethod.AdditionalData["keyPath"].Value<string>());
+                await tester.ExplorerClient.CancelReservationAsync(user.DerivationScheme, new[] { keyPath });
+
+                var secondInvoice = await CreateInvoice();
+                if (lazy)
+                    await client.ActivateInvoicePaymentMethod(secondInvoice.Id, "BTC");
+                var secondPaymentMethods = await client.GetInvoicePaymentMethods(secondInvoice.Id);
+
+                if (lazy)
+                {
+                    var btc = secondPaymentMethods.First(s => s.PaymentMethodId == "BTC-CHAIN");
+                    Assert.Null(btc.Destination);
+                }
+                else
+                {
+                    var remainingPaymentMethod = Assert.Single(secondPaymentMethods);
+                    Assert.Equal(lightningPaymentMethod, remainingPaymentMethod.PaymentMethodId);
+                }
+
+                await TestUtils.EventuallyAsync(async () =>
+                {
+                    var logs = await tester.PayTester.InvoiceRepository.GetInvoiceLogs(secondInvoice.Id);
+                    Assert.Contains(logs, log =>
+                        log.Severity == InvoiceEventData.EventSeverity.Error &&
+                        log.Message == $"{onChainPaymentMethod}: Destination is already tracked; disabling this payment method for the new invoice");
+                });
+            }
         }
 
         [Fact]
@@ -1608,6 +1743,10 @@ namespace BTCPayServer.Tests
                 new Invoice() { Price = 0.000000019m, Currency = "BTC", FullNotifications = true }, Facade.Merchant);
             Assert.Equal(0.000000019m, invoice4.Price);
 
+            var store = await btcpayClient.GetStore(user.StoreId);
+            store.AllowZeroAmountInvoices = true;
+            await btcpayClient.UpdateStore(store.Id, store);
+
             var invoice = user.BitPay.CreateInvoice(
                 new Invoice() { Price = -0.1m, Currency = "BTC", FullNotifications = true }, Facade.Merchant);
             Assert.Equal(0.0m, invoice.Price);
@@ -1628,6 +1767,13 @@ namespace BTCPayServer.Tests
             Assert.Equal(50.51m, invoice5g.Amount);
             Assert.Equal(50.51m, (decimal)invoice5g.Metadata["taxIncluded"]);
             Assert.Equal("000000161", (string)invoice5g.Metadata["orderId"]);
+
+
+            invoice5g = await greenfield.UpdateInvoice(invoice5g.Id, new UpdateInvoiceRequest
+            {
+                Metadata = new JObject { new JProperty("orderId", "000000162") }
+            });
+            Assert.Equal("000000162", (string)invoice5g.Metadata["orderId"]);
 
             var zeroInvoice = await greenfield.CreateInvoice(user.StoreId, new CreateInvoiceRequest()
             {
@@ -1664,6 +1810,7 @@ namespace BTCPayServer.Tests
         public async Task InvoiceFlowThroughDifferentStatesCorrectly()
         {
             using var tester = CreateServerTester();
+            tester.PayTester.DisableSSRFProtection = true;
             await tester.StartAsync();
             var user = tester.NewAccount();
             await user.GrantAccessAsync();
@@ -2048,210 +2195,37 @@ namespace BTCPayServer.Tests
 
         [Fact(Timeout = LongRunningTestTimeout)]
         [Trait("Integration", "Integration")]
-        public async Task CanFixMappedDomainAppType()
+        public async Task CreateStoreDoesNotTrustCanEditPreferredExchange()
         {
             using var tester = CreateServerTester(newDb: true);
             await tester.StartAsync();
-            var f = tester.PayTester.GetService<ApplicationDbContextFactory>();
-            const string id = "BTCPayServer.Services.PoliciesSettings";
-            using (var ctx = f.CreateContext())
+            var account = tester.NewAccount();
+            await account.RegisterAsync();
+
+            var repository = tester.PayTester.GetService<StoreRepository>();
+            var template = new Data.StoreData { StoreName = "Template" };
+            var templateBlob = template.GetStoreBlob();
+            var rateSettings = templateBlob.GetOrCreateRateSettings(false);
+            rateSettings.PreferredExchange = "coingecko";
+            rateSettings.RateScript = "X_X = kraken(X_X)";
+            rateSettings.RateScripting = true;
+            template.SetStoreBlob(templateBlob);
+            await repository.SetDefaultStoreTemplate(template);
+
+            var controller = account.GetController<UIUserStoresController>(false);
+            await controller.CreateStore(new CreateStoreViewModel
             {
-                // remove existing policies setting
-                var setting = await ctx.Settings.FirstOrDefaultAsync(c => c.Id == id);
-                if (setting != null) ctx.Settings.Remove(setting);
-                // create legacy policies setting that needs migration
-                setting = new SettingData { Id = id, Value = JObject.Parse("{\"RootAppId\": null, \"RootAppType\": 1, \"Experimental\": false, \"PluginSource\": null, \"LockSubscription\": false, \"DisableSSHService\": false, \"PluginPreReleases\": false, \"BlockExplorerLinks\": [],\"DomainToAppMapping\": [{\"AppId\": \"87kj5yKay8mB4UUZcJhZH5TqDKMD3CznjwLjiu1oYZXe\", \"Domain\": \"donate.nicolas-dorier.com\", \"AppType\": 0}], \"CheckForNewVersions\": false, \"AllowHotWalletForAll\": false, \"RequiresConfirmedEmail\": false, \"DiscourageSearchEngines\": false, \"DisableNonAdminCreateUserApi\": false, \"AllowHotWalletRPCImportForAll\": false, \"AllowLightningInternalNodeForAll\": false, \"DisableStoresToUseServerEmailSettings\": false}").ToString() };
-                ctx.Settings.Add(setting);
-                await ctx.SaveChangesAsync();
-            }
-            await tester.RestartMigration();
-            using (var ctx = f.CreateContext())
-            {
-                var setting = await ctx.Settings.FirstOrDefaultAsync(c => c.Id == id);
-                var o = JObject.Parse(setting.Value);
-                Assert.Equal("Crowdfund", o["RootAppType"].Value<string>());
-                o = (JObject)((JArray)o["DomainToAppMapping"])[0];
-                Assert.Equal("PointOfSale", o["AppType"].Value<string>());
-            }
-        }
+                Name = "Test Store",
+                DefaultCurrency = "USD",
+                CanEditPreferredExchange = true,
+                PreferredExchange = "attacker"
+            });
 
-        [Fact(Timeout = LongRunningTestTimeout)]
-        [Trait("Integration", "Integration")]
-        public async Task CanMigrateFileIds()
-        {
-            using var tester = CreateServerTester(newDb: true);
-            tester.DeleteStore = false;
-            await tester.StartAsync();
-
-            var user = tester.NewAccount();
-            await user.GrantAccessAsync();
-
-            using (var ctx = tester.PayTester.GetService<ApplicationDbContextFactory>().CreateContext())
-            {
-                var storeConfig = """
-                    {
-                        "spread": 0.0,
-                        "cssFileId": "2a51c49a-9d54-4013-80a2-3f6e69d08523",
-                        "logoFileId": "8f890691-87f9-4c65-80e5-3b7ffaa3551f",
-                        "soundFileId": "62bc4757-b92b-4a3b-a8ab-0e9b693d6a29",
-                        "networkFeeMode": "MultiplePaymentsOnly",
-                        "defaultCurrency": "USD",
-                        "showStoreHeader": true,
-                        "celebratePayment": true,
-                        "paymentTolerance": 0.0,
-                        "invoiceExpiration": 15,
-                        "preferredExchange": "kraken",
-                        "showRecommendedFee": true,
-                        "monitoringExpiration": 1440,
-                        "showPayInWalletButton": true,
-                        "displayExpirationTimer": 5,
-                        "excludedPaymentMethods": null,
-                        "recommendedFeeBlockTarget": 1
-                    }
-                    """;
-                var serverConfig = """
-                    {
-                        "CssUri": null,
-                        "FirstRun": false,
-                        "LogoFileId": "ce71d90a-dd90-40a3-b1f0-96d00c9abb52",
-                        "CustomTheme": true,
-                        "CustomThemeCssUri": null,
-                        "CustomThemeFileId": "9b00f4ed-914b-437b-abd2-9a90c1b22c34",
-                        "CustomThemeExtension": 0
-                    }
-                    """;
-                await ctx.Database.GetDbConnection().ExecuteAsync("""
-                    UPDATE "Stores" SET "StoreBlob"=@storeConfig::JSONB WHERE "Id"=@storeId;
-                    """, new { storeId = user.StoreId, storeConfig });
-                await ctx.Database.GetDbConnection().ExecuteAsync("""
-                    UPDATE "Settings" SET "Value"=@serverConfig::JSONB WHERE "Id"='BTCPayServer.Services.ThemeSettings';
-                    """, new { serverConfig });
-                await ctx.Database.GetDbConnection().ExecuteAsync("""
-                    INSERT INTO "Files" VALUES (@id, @fileName, @id || '-' || @fileName, NOW(), @userId);
-                    """,
-                    new[]
-                    {
-                        new { id = "2a51c49a-9d54-4013-80a2-3f6e69d08523", fileName = "store.css", userId = user.UserId },
-                        new { id = "8f890691-87f9-4c65-80e5-3b7ffaa3551f", fileName = "store.png", userId = user.UserId },
-                        new { id = "ce71d90a-dd90-40a3-b1f0-96d00c9abb52", fileName = "admin.png", userId = user.UserId },
-                        new { id = "9b00f4ed-914b-437b-abd2-9a90c1b22c34", fileName = "admin.css", userId = user.UserId },
-                        new { id = "62bc4757-b92b-4a3b-a8ab-0e9b693d6a29", fileName = "store.mp3", userId = user.UserId },
-                    });
-                await ctx.Database.GetDbConnection().ExecuteAsync("""
-                    DELETE FROM "__EFMigrationsHistory" WHERE "MigrationId"='20240508015052_fileid'
-                    """);
-                await ctx.Database.MigrateAsync();
-                ((MemoryCache)tester.PayTester.GetService<IMemoryCache>()).Clear();
-            }
-
-            var controller = tester.PayTester.GetController<UIStoresController>(user.UserId, user.StoreId);
-            var vm = await controller.GeneralSettings(user.StoreId).AssertViewModelAsync<GeneralSettingsViewModel>();
-            Assert.Equal(tester.PayTester.ServerUriWithIP + "LocalStorage/8f890691-87f9-4c65-80e5-3b7ffaa3551f-store.png", vm.LogoUrl);
-            Assert.Equal(tester.PayTester.ServerUriWithIP + "LocalStorage/2a51c49a-9d54-4013-80a2-3f6e69d08523-store.css", vm.CssUrl);
-
-            var vm2 = await controller.CheckoutAppearance().AssertViewModelAsync<CheckoutAppearanceViewModel>();
-            Assert.Equal(tester.PayTester.ServerUriWithIP + "LocalStorage/62bc4757-b92b-4a3b-a8ab-0e9b693d6a29-store.mp3", vm2.PaymentSoundUrl);
-
-            var serverController = tester.PayTester.GetController<UIServerController>();
-            var branding = await serverController.Branding().AssertViewModelAsync<BrandingViewModel>();
-
-            Assert.Equal(tester.PayTester.ServerUriWithIP + "LocalStorage/ce71d90a-dd90-40a3-b1f0-96d00c9abb52-admin.png", branding.LogoUrl);
-            Assert.Equal(tester.PayTester.ServerUriWithIP + "LocalStorage/9b00f4ed-914b-437b-abd2-9a90c1b22c34-admin.css", branding.CustomThemeCssUrl);
-        }
-
-        [Fact(Timeout = LongRunningTestTimeout)]
-        [Trait("Integration", "Integration")]
-        [Obsolete]
-        public async Task CanDoLabelMigrations()
-        {
-            using var tester = CreateServerTester(newDb: true);
-            await tester.StartAsync();
-            var dbf = tester.PayTester.GetService<ApplicationDbContextFactory>();
-            int walletCount = 1000;
-            var wallet = "walletttttttttttttttttttttttttttt";
-            using (var db = dbf.CreateContext())
-            {
-                for (int i = 0; i < walletCount; i++)
-                {
-                    var walletData = new WalletData() { Id = $"S-{wallet}{i}-BTC" };
-                    walletData.Blob = ZipUtils.Zip("{\"LabelColors\": { \"label1\" : \"black\", \"payout\":\"green\" }}");
-                    db.Wallets.Add(walletData);
-                }
-                await db.SaveChangesAsync();
-            }
-            uint256 firstTxId = null;
-            using (var db = dbf.CreateContext())
-            {
-                int transactionCount = 10_000;
-                for (int i = 0; i < transactionCount; i++)
-                {
-                    var txId = RandomUtils.GetUInt256();
-                    var wt = new WalletTransactionData()
-                    {
-                        WalletDataId = $"S-{wallet}{i % walletCount}-BTC",
-                        TransactionId = txId.ToString(),
-                    };
-                    firstTxId ??= txId;
-                    if (i != 10)
-                        wt.Blob = ZipUtils.Zip("{\"Comment\":\"test\"}");
-                    if (i % 1240 != 0)
-                    {
-                        wt.Labels = "[{\"type\":\"raw\", \"text\":\"label1\"}]";
-                    }
-                    else if (i == 0)
-                    {
-                        wt.Labels = "[{\"type\":\"raw\", \"text\":\"label1\"},{\"type\":\"raw\", \"text\":\"labelo" + i + "\"}, " +
-                            "{\"type\":\"payout\", \"text\":\"payout\", \"pullPaymentPayouts\":{\"pp1\":[\"p1\",\"p2\"],\"pp2\":[\"p3\"]}}]";
-                    }
-                    else
-                    {
-                        wt.Labels = "[{\"type\":\"raw\", \"text\":\"label1\"},{\"type\":\"raw\", \"text\":\"labelo" + i + "\"}]";
-                    }
-                    db.WalletTransactions.Add(wt);
-                }
-                await db.SaveChangesAsync();
-            }
-            await tester.RestartMigration();
-            var migrator = tester.PayTester.GetService<IEnumerable<IHostedService>>().OfType<DbMigrationsHostedService>().First();
-            await migrator.MigratedTransactionLabels(0);
-
-            var walletRepo = tester.PayTester.GetService<WalletRepository>();
-            var wi1 = await walletRepo.GetWalletLabels(new WalletId($"{wallet}0", "BTC"));
-            Assert.Equal(3, wi1.Length);
-            Assert.Contains(wi1, o => o.Label == "label1" && o.Color == "black");
-            Assert.Contains(wi1, o => o.Label == "labelo0" && o.Color == "#000");
-            Assert.Contains(wi1, o => o.Label == "payout" && o.Color == "green");
-
-            var txInfo = await walletRepo.GetWalletTransactionsInfo(new WalletId($"{wallet}0", "BTC"), new[] { firstTxId.ToString() });
-            Assert.Equal("test", txInfo.Values.First().Comment);
-            // Should have the 2 raw labels, and one legacy label for payouts
-            Assert.Equal(3, txInfo.Values.First().LegacyLabels.Count);
-            var payoutLabel = txInfo.Values.First().LegacyLabels.Select(l => l.Value).OfType<PayoutLabel>().First();
-            Assert.Equal(2, payoutLabel.PullPaymentPayouts.Count);
-            Assert.Equal(2, payoutLabel.PullPaymentPayouts["pp1"].Count);
-            Assert.Single(payoutLabel.PullPaymentPayouts["pp2"]);
-        }
-
-        [Fact(Timeout = LongRunningTestTimeout)]
-        [Trait("Integration", "Integration")]
-        public async Task CanDoRateSourceMigration()
-        {
-            using var tester = CreateServerTester(newDb: true);
-            await tester.StartAsync();
-            var acc = tester.NewAccount();
-            await acc.CreateStoreAsync();
-            var db = tester.PayTester.GetService<ApplicationDbContextFactory>();
-            using var ctx = db.CreateContext();
-            var store = (await ctx.Stores.AsNoTracking().ToListAsync())[0];
-            var b = store.GetStoreBlob();
-            b.GetOrCreateRateSettings(false).PreferredExchange = "coinaverage";
-            store.SetStoreBlob(b);
-            await ctx.SaveChangesAsync();
-            await ctx.Database.ExecuteSqlRawAsync("DELETE FROM \"__EFMigrationsHistory\" WHERE \"MigrationId\"='20230123062447_migrateoldratesource'");
-            await ctx.Database.MigrateAsync();
-            store = (await ctx.Stores.AsNoTracking().ToListAsync())[0];
-            b = store.GetStoreBlob();
-            Assert.Equal("coingecko", b.GetOrCreateRateSettings(false).PreferredExchange);
+            var store = await repository.FindStore(controller.CreatedStoreId);
+            rateSettings = store.GetStoreBlob().GetRateSettings(false);
+            Assert.True(rateSettings.RateScripting);
+            Assert.Equal("X_X = kraken(X_X)", rateSettings.RateScript);
+            Assert.Equal("coingecko", rateSettings.PreferredExchange);
         }
 
         [Fact(Timeout = LongRunningTestTimeout)]
@@ -2574,192 +2548,118 @@ namespace BTCPayServer.Tests
 
 
 
-        [Fact(Timeout = LongRunningTestTimeout)]
-        [Trait("Integration", "Integration")]
-        public async Task CanDoInvoiceMigrations()
-        {
-            using var tester = CreateServerTester(newDb: true);
-            await tester.StartAsync();
-
-            var acc = tester.NewAccount();
-            await acc.GrantAccessAsync(true);
-            await acc.CreateStoreAsync();
-            await acc.RegisterDerivationSchemeAsync("BTC");
-            var store = await tester.PayTester.StoreRepository.FindStore(acc.StoreId);
-
-            var blob = store.GetStoreBlob();
-            var serializer = new Serializer(null);
-
-            blob.AdditionalData = new Dictionary<string, JToken>();
-            blob.AdditionalData.Add("rateRules", JToken.Parse(
-                serializer.ToString(new List<MigrationStartupTask.RateRule_Obsolete>()
-                {
-                        new MigrationStartupTask.RateRule_Obsolete()
-                        {
-                            Multiplier = 2
-                        }
-                })));
-
-            blob.AdditionalData.Add("onChainMinValue", JToken.Parse(
-                serializer.ToString(new CurrencyValue()
-                {
-                    Currency = "USD",
-                    Value = 5m
-                }.ToString())));
-            blob.AdditionalData.Add("lightningMaxValue", JToken.Parse(
-                serializer.ToString(new CurrencyValue()
-                {
-                    Currency = "USD",
-                    Value = 5m
-                }.ToString())));
-
-            store.SetStoreBlob(blob);
-            await tester.PayTester.StoreRepository.UpdateStore(store);
-            await tester.RestartMigration();
-
-            store = await tester.PayTester.StoreRepository.FindStore(acc.StoreId);
-
-            blob = store.GetStoreBlob();
-            Assert.Empty(blob.AdditionalData);
-            Assert.Single(blob.PaymentMethodCriteria);
-            Assert.Contains(blob.PaymentMethodCriteria,
-                criteria => criteria.PaymentMethod == PaymentTypes.CHAIN.GetPaymentMethodId("BTC") &&
-                            criteria.Above && criteria.Value.Value == 5m && criteria.Value.Currency == "USD");
-            var handlers = tester.PayTester.GetService<PaymentMethodHandlerDictionary>();
-
-            await acc.ImportOldInvoices();
-
-            var dbContext = tester.PayTester.GetService<ApplicationDbContextFactory>().CreateContext();
-            var invoiceMigrator = tester.PayTester.GetService<InvoiceBlobMigratorHostedService>();
-            invoiceMigrator.BatchSize = 2;
-            await invoiceMigrator.ResetMigration();
-            await invoiceMigrator.StartAsync(default);
-            tester.DeleteStore = false;
-            await TestUtils.EventuallyAsync(async () =>
-            {
-                var invoices = await dbContext.Invoices.AsNoTracking().ToListAsync();
-                foreach (var invoice in invoices)
-                {
-                    Assert.NotNull(invoice.Currency);
-                    Assert.NotNull(invoice.Amount);
-                    Assert.NotNull(invoice.Blob2);
-                }
-                Assert.True(await invoiceMigrator.IsComplete());
-            });
-            var invoiceRepo = tester.PayTester.GetService<InvoiceRepository>();
-            var invoice = await invoiceRepo.GetInvoice("Q7RqoHLngK9svM4MgRyi9y");
-#pragma warning disable CS0618 // Type or member is obsolete
-            var p = invoice.Payments.First(p => p.Id == "26c879f3d27a894a62f8730c84205ac9dec38b7bbc0a11ccc0c196d1259b25aa-1");
-#pragma warning restore CS0618 // Type or member is obsolete
-            var details = p.GetDetails<BitcoinLikePaymentData>(handlers.GetBitcoinHandler("BTC"));
-            Assert.Equal("6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d", details.AssetId.ToString());
-        }
-
         [Fact(Timeout = TestUtils.TestTimeout)]
         [Trait("Integration", "Integration")]
-        public async Task CanConfigureStorage()
+        public async Task CanViewFiles()
         {
-            using var tester = CreateServerTester();
+            using var tester = CreateServerTester(newDb: true);
             await tester.StartAsync();
             var user = tester.NewAccount();
             user.GrantAccess();
             var controller = tester.PayTester.GetController<UIServerController>(user.UserId, user.StoreId);
-
-
-            //Once we select a provider, redirect to its view
-            var localResult = Assert
-                .IsType<RedirectToActionResult>(controller.Storage(new StorageSettings()
-                {
-                    Provider = StorageProvider.FileSystem
-                }));
-            Assert.Equal(nameof(UIServerController.StorageProvider), localResult.ActionName);
-            Assert.Equal(StorageProvider.FileSystem.ToString(), localResult.RouteValues["provider"]);
-
-
-            var AmazonS3result = Assert
-                .IsType<RedirectToActionResult>(controller.Storage(new StorageSettings()
-                {
-                    Provider = StorageProvider.AmazonS3
-                }));
-            Assert.Equal(nameof(UIServerController.StorageProvider), AmazonS3result.ActionName);
-            Assert.Equal(StorageProvider.AmazonS3.ToString(), AmazonS3result.RouteValues["provider"]);
-
-            var GoogleResult = Assert
-                .IsType<RedirectToActionResult>(controller.Storage(new StorageSettings()
-                {
-                    Provider = StorageProvider.GoogleCloudStorage
-                }));
-            Assert.Equal(nameof(UIServerController.StorageProvider), GoogleResult.ActionName);
-            Assert.Equal(StorageProvider.GoogleCloudStorage.ToString(), GoogleResult.RouteValues["provider"]);
-
-
-            var AzureResult = Assert
-                .IsType<RedirectToActionResult>(controller.Storage(new StorageSettings()
-                {
-                    Provider = StorageProvider.AzureBlobStorage
-                }));
-            Assert.Equal(nameof(UIServerController.StorageProvider), AzureResult.ActionName);
-            Assert.Equal(StorageProvider.AzureBlobStorage.ToString(), AzureResult.RouteValues["provider"]);
-
-            //Cool, we get redirected to the config pages
-            //Let's configure this stuff
-
-            //Let's try and cheat and go to an invalid storage provider config
-            Assert.Equal(nameof(Storage), (Assert
-                .IsType<RedirectToActionResult>(await controller.StorageProvider("I am not a real provider"))
-                .ActionName));
-
-            //ok no more messing around, let's configure this shit.
-            var fileSystemStorageConfiguration = Assert.IsType<FileSystemStorageConfiguration>(Assert
-                .IsType<ViewResult>(await controller.StorageProvider(StorageProvider.FileSystem.ToString()))
-                .Model);
-
-            //local file system does not need config, easy days!
-            Assert.IsType<ViewResult>(
-                await controller.EditFileSystemStorageProvider(fileSystemStorageConfiguration));
-
-            //ok cool, let's see if this got set right
-            var shouldBeRedirectingToLocalStorageConfigPage =
-                Assert.IsType<RedirectToActionResult>(await controller.Storage());
-            Assert.Equal(nameof(StorageProvider), shouldBeRedirectingToLocalStorageConfigPage.ActionName);
-            Assert.Equal(StorageProvider.FileSystem,
-                shouldBeRedirectingToLocalStorageConfigPage.RouteValues["provider"]);
-
-
-            //if we tell the settings page to force, it should allow us to select a new provider
-            Assert.IsType<ChooseStorageViewModel>(Assert.IsType<ViewResult>(await controller.Storage(true)).Model);
-
-            //awesome, now let's see if the files result says we're all set up
             var viewFilesViewModel =
                 Assert.IsType<ViewFilesViewModel>(Assert.IsType<ViewResult>(await controller.Files()).Model);
-            Assert.True(viewFilesViewModel.StorageConfigured);
             Assert.Empty(viewFilesViewModel.Files);
         }
 
         [Fact]
         [Trait("Integration", "Integration")]
-        public async Task CanUseLocalProviderFiles()
+        public async Task CanUseLocalFiles()
         {
-            using var tester = CreateServerTester();
+            using var tester = CreateServerTester(newDb: true);
             await tester.StartAsync();
             var user = tester.NewAccount();
             await user.GrantAccessAsync();
             var controller = tester.PayTester.GetController<UIServerController>(user.UserId, user.StoreId);
 
-            var fileSystemStorageConfiguration = Assert.IsType<FileSystemStorageConfiguration>(Assert
-                .IsType<ViewResult>(await controller.StorageProvider(StorageProvider.FileSystem.ToString()))
-                .Model);
-            Assert.IsType<ViewResult>(
-                await controller.EditFileSystemStorageProvider(fileSystemStorageConfiguration));
-
-            var shouldBeRedirectingToLocalStorageConfigPage =
-                Assert.IsType<RedirectToActionResult>(await controller.Storage());
-            Assert.Equal(nameof(StorageProvider), shouldBeRedirectingToLocalStorageConfigPage.ActionName);
-            Assert.Equal(StorageProvider.FileSystem,
-                shouldBeRedirectingToLocalStorageConfigPage.RouteValues["provider"]);
-
             var fileId = await CanUploadFile(controller);
             await CanRemoveFile(controller, fileId);
+
+            var fileService = tester.PayTester.GetService<FileService>();
+            var repository = tester.PayTester.GetService<StoredFileRepository>();
+            var root = tester.PayTester.GetService<Microsoft.Extensions.Options.IOptions<DataDirectories>>().Value.StorageDir;
+            using var http = new HttpClient();
+            foreach (var deletingAsAdmin in new[] { false, true })
+            {
+                var name = "Photo 日本語 #100%.TXT";
+                var file = await fileService.AddFile(TestUtils.GetFormFile(name, "local content"), user.UserId);
+                var storedFile = await repository.GetFile(file.Id);
+                Assert.Equal(name, storedFile.FileName);
+                Assert.True(Guid.TryParse(storedFile.StorageFileName[..36], out _));
+                Assert.EndsWith("-" + name.ToLowerInvariant(), storedFile.StorageFileName);
+                var path = Path.Combine(root, storedFile.StorageFileName);
+                Assert.Equal("local content", await File.ReadAllTextAsync(path));
+                var url = await fileService.GetFileUrl(tester.PayTester.ServerUri, file.Id);
+                Assert.Equal("local content", await http.GetStringAsync(url));
+                using (var response = await http.GetAsync(url + "?download"))
+                {
+                    Assert.Equal("attachment", response.Content.Headers.ContentDisposition?.DispositionType);
+                    Assert.Equal("nosniff", Assert.Single(response.Headers.GetValues("X-Content-Type-Options")));
+                }
+                var prefixedUrl = await fileService.GetFileUrl(new Uri("https://example.com/btcpay/"), file.Id);
+                Assert.Equal("https://example.com/btcpay/LocalStorage/" +
+                    Uri.EscapeDataString(storedFile.StorageFileName), prefixedUrl);
+
+                foreach (var invalidUserId in new[] { null, "" })
+                {
+                    await Assert.ThrowsAnyAsync<ArgumentException>(() => fileService.RemoveFile(file.Id, invalidUserId));
+#pragma warning disable CS0618 // Verify that the compatibility adapter also rejects ownership bypasses.
+                    var legacyFileService = tester.PayTester.GetService<IFileService>();
+#pragma warning restore CS0618
+                    await Assert.ThrowsAnyAsync<ArgumentException>(() => legacyFileService.RemoveFile(file.Id, invalidUserId));
+                    Assert.True(File.Exists(path));
+                    Assert.NotNull(await repository.GetFile(file.Id));
+                }
+
+                await fileService.RemoveFile(file.Id, "another-user");
+                Assert.True(File.Exists(path));
+                Assert.NotNull(await repository.GetFile(file.Id));
+                if (deletingAsAdmin)
+                    await fileService.RemoveFileAsAdmin(file.Id);
+                else
+                    await fileService.RemoveFile(file.Id, user.UserId);
+                Assert.False(File.Exists(path));
+                Assert.Null(await repository.GetFile(file.Id));
+
+                // Both deletion paths can clean up a record when the physical file is already gone.
+                file = await fileService.AddFile(TestUtils.GetFormFile(name, "local content"), user.UserId);
+                storedFile = await repository.GetFile(file.Id);
+                File.Delete(Path.Combine(root, storedFile.StorageFileName));
+                if (deletingAsAdmin)
+                    await fileService.RemoveFileAsAdmin(file.Id);
+                else
+                    await fileService.RemoveFile(file.Id, user.UserId);
+                Assert.Null(await repository.GetFile(file.Id));
+            }
+
+            // Reject invalid input before writing files.
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                fileService.AddFile(new FormFile(Stream.Null, 0, 0, "file", "../outside.txt"), user.UserId));
+
+            // A failed copy must not leave a partial file or a database record.
+            var filesBefore = Directory.GetFiles(root).OrderBy(path => path).ToArray();
+            var failedUpload = new FailingFormFile();
+            var error = await Assert.ThrowsAsync<IOException>(() => fileService.AddFile(failedUpload, user.UserId));
+            Assert.Same(failedUpload.Error, error);
+            Assert.Equal(filesBefore, Directory.GetFiles(root).OrderBy(path => path).ToArray());
+            Assert.Empty(await repository.GetFiles());
+
+            // A failed database insert must not leave the completed file behind either.
+            await Assert.ThrowsAsync<DbUpdateException>(() =>
+                fileService.AddFile(TestUtils.GetFormFile("orphan.txt", "local content"), "nonexistent-user"));
+            Assert.Equal(filesBefore, Directory.GetFiles(root).OrderBy(path => path).ToArray());
+            Assert.Empty(await repository.GetFiles());
+        }
+
+        private class FailingFormFile() : FormFile(Stream.Null, 0, 0, "file", "partial.txt"), IFormFile
+        {
+            public IOException Error { get; } = new IOException("Upload interrupted");
+
+            async Task IFormFile.CopyToAsync(Stream target, CancellationToken cancellationToken)
+            {
+                await target.WriteAsync(Encoding.UTF8.GetBytes("partial content"), cancellationToken);
+                throw Error;
+            }
         }
 
         internal static async Task<string> CanUploadFile(UIServerController controller)
@@ -2884,7 +2784,7 @@ namespace BTCPayServer.Tests
             await acc.CreateLNAddress();
             await acc.PayOnLNAddress();
 
-            var report = await GetReport(acc, new() { ViewName = "Payments" });
+            var report = await GetReport(acc, "Payments");
             // 1 payment on LN Address
             // 1 payment on LNURL
             // 1 payment on BOLT11
@@ -2900,7 +2800,7 @@ namespace BTCPayServer.Tests
             Assert.Single(paymentTypes["On-Chain"]);
 
             // 2 on-chain transactions: It received from the cashcow, then paid its own invoice
-            report = await GetReport(acc, new() { ViewName = "Wallets" });
+            report = await GetReport(acc, "Wallets");
             var txIdIndex = report.GetIndex("TransactionId");
             var balanceIndex = report.GetIndex("BalanceChange");
             Assert.Equal(2, report.Data.Count);
@@ -2908,7 +2808,7 @@ namespace BTCPayServer.Tests
             Assert.Contains(report.Data, d => d[balanceIndex]["v"].Value<decimal>() == 1.0m);
 
             // Items sold
-            report = await GetReport(acc, new() { ViewName = "Sales" });
+            report = await GetReport(acc, "Sales");
             var itemIndex = report.GetIndex("Product");
             var countIndex = report.GetIndex("Quantity");
             var itemsCount = report.Data.GroupBy(d => d[itemIndex].Value<string>())
@@ -2916,31 +2816,20 @@ namespace BTCPayServer.Tests
             Assert.Equal(8, itemsCount["green-tea"]);
             Assert.Equal(1, itemsCount["black-tea"]);
 
-            await acc.ImportOldInvoices();
-            var date2018 = new DateTimeOffset(2018, 1, 1, 0, 0, 0, TimeSpan.Zero);
-            report = await GetReport(acc, new() { ViewName = "Payments", TimePeriod = new TimePeriod() { From = date2018, To = date2018 + TimeSpan.FromDays(365) } });
-            var invoiceIdIndex = report.GetIndex("InvoiceId");
-            var invoiceCurrencyAmountIndex = report.GetIndex("InvoiceCurrencyAmount");
-            var rateIndex = report.GetIndex("Rate");
-            var oldPaymentsCount = report.Data.Count(d => d[invoiceIdIndex].Value<string>() == "Q7RqoHLngK9svM4MgRyi9y");
-            Assert.Equal(9, oldPaymentsCount); // 11 payments, but 2 unaccounted
-            Assert.Single(report.Data, d =>
-            d[invoiceIdIndex].Value<string>() == "Q7RqoHLngK9svM4MgRyi9y" &&
-            GetAmount(rateIndex, d) == 6596.35m &&
-            GetAmount(invoiceCurrencyAmountIndex, d) == 1.18m);
-
             var addr = await tester.ExplorerNode.GetNewAddressAsync();
             // Two invoices get refunded
             for (int i = 0; i < 2; i++)
             {
                 var inv = await client.CreateInvoice(acc.StoreId, new CreateInvoiceRequest() { Amount = 10m, Currency = "USD" });
                 await acc.PayInvoice(inv.Id);
-                await client.MarkInvoiceStatus(inv.Id, new MarkInvoiceStatusRequest() { Status = InvoiceStatus.Settled });
-                var refund = await client.RefundInvoice(inv.Id, new RefundInvoiceRequest() { RefundVariant = RefundVariant.Fiat, PayoutMethodId = "BTC-CHAIN" });
+                await tester.WaitForEvent<InvoiceEvent>(
+                    async () => await tester.ExplorerNode.GenerateAsync(5),
+                    evt => evt.InvoiceId == inv.Id && evt.Name == InvoiceEvent.PaymentSettled);
+                var refund = await client.RefundInvoice(inv.Id, new RefundInvoiceRequest() { RefundVariant = RefundVariant.Fiat, PayoutMethods = new[] { "BTC-CHAIN" } });
 
                 async Task AssertData(string currency, decimal awaiting, decimal limit, decimal completed, bool fullyPaid)
                 {
-                    report = await GetReport(acc, new() { ViewName = "Refunds" });
+                    report = await GetReport(acc, "Refunds");
                     var currencyIndex = report.GetIndex("Currency");
                     var awaitingIndex = report.GetIndex("Awaiting");
                     var fullyPaidIndex = report.GetIndex("FullyPaid");
@@ -2957,16 +2846,16 @@ namespace BTCPayServer.Tests
                 await AssertData("USD", awaiting: 0.0m, limit: 10.0m, completed: 0.0m, fullyPaid: false);
                 var payout = await client.CreatePayout(refund.Id, new CreatePayoutRequest() { Destination = addr.ToString(), PayoutMethodId = "BTC-CHAIN" });
                 await AssertData("USD", awaiting: 10.0m, limit: 10.0m, completed: 0.0m, fullyPaid: false);
-                await client.ApprovePayout(acc.StoreId, payout.Id, new ApprovePayoutRequest());
+                await client.ApprovePayout(payout.Id, new ApprovePayoutRequest());
                 await AssertData("USD", awaiting: 10.0m, limit: 10.0m, completed: 0.0m, fullyPaid: false);
                 if (i == 0)
                 {
-                    await client.MarkPayoutPaid(acc.StoreId, payout.Id);
+                    await client.MarkPayoutPaid(payout.Id);
                     await AssertData("USD", awaiting: 0.0m, limit: 10.0m, completed: 10.0m, fullyPaid: true);
                 }
                 if (i == 1)
                 {
-                    await client.CancelPayout(acc.StoreId, payout.Id);
+                    await client.CancelPayout(payout.Id);
                     await AssertData("USD", awaiting: 0.0m, limit: 10.0m, completed: 0.0m, fullyPaid: false);
                 }
             }
@@ -2978,10 +2867,16 @@ namespace BTCPayServer.Tests
             return Math.Round(jobj["v"].Value<decimal>(), jobj["d"].Value<int>());
         }
 
-        private async Task<StoreReportResponse> GetReport(TestAccount acc, StoreReportRequest req)
+        private async Task<StoreReportResponse> GetReport(TestAccount acc, string viewName, DateTimeOffset? from = null, DateTimeOffset? to = null)
         {
-            var controller = acc.GetController<UIReportsController>();
-            return (await controller.StoreReportsJson(acc.StoreId, req)).AssertType<OkObjectResult>()
+            var search = new SearchString(null);
+            search.SetFilter("view", viewName);
+            if (from is not null)
+                search.SetFilter("startdate", from.Value.ToString("O", CultureInfo.InvariantCulture));
+            if (to is not null)
+                search.SetFilter("enddate", to.Value.ToString("O", CultureInfo.InvariantCulture));
+            var controller = acc.GetController<GreenfieldReportsController>();
+            return (await controller.StoreReports(controller.User, acc.StoreId, search)).AssertType<OkObjectResult>()
                 .Value
                 .AssertType<StoreReportResponse>();
         }

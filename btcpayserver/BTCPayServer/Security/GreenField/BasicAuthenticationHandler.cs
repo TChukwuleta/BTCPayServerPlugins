@@ -44,9 +44,12 @@ namespace BTCPayServer.Security.Greenfield
                 var encodedUsernamePassword =
                     authHeader.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries)[1].Trim();
                 var decodedUsernamePassword =
-                    Encoding.UTF8.GetString(Convert.FromBase64String(encodedUsernamePassword)).Split(':');
-                username = decodedUsernamePassword[0];
-                password = decodedUsernamePassword[1];
+                    Encoding.UTF8.GetString(Convert.FromBase64String(encodedUsernamePassword));
+                var separatorIndex = decodedUsernamePassword.IndexOf(':');
+                if (separatorIndex < 0)
+                    throw new FormatException();
+                username = decodedUsernamePassword[..separatorIndex];
+                password = decodedUsernamePassword[(separatorIndex + 1)..];
             }
             catch (Exception)
             {
@@ -56,32 +59,35 @@ namespace BTCPayServer.Security.Greenfield
 
             var user = await userManager.Users
                 .Include(applicationUser => applicationUser.Fido2Credentials)
+                .Include(applicationUser => applicationUser.AccessRestrictions)
                 .FirstOrDefaultAsync(applicationUser =>
                     applicationUser.NormalizedUserName == userManager.NormalizeName(username));
 
-            // We disable throttling for new accounts to give time to create API keys via greenfield API.
-            if (user?.Created is not {} created ||
-                (DateTimeOffset.UtcNow - created) > TimeSpan.FromMinutes(5))
-            {
-                if (Context.Connection.RemoteIpAddress?.ToString() is string ip)
-                    if (!await rateLimitService.Throttle(ZoneLimits.Login, ip))
-                        return Fail($"Basic authentication failed: Rate limited. Please use authentication with API Keys to avoid throttling.");
-            }
+            // Give new accounts time to create API keys via the Greenfield API.
+            TimeSpan? accountAge = user?.Created is { } created ? DateTimeOffset.UtcNow - created : null;
+            var isNewAccount = accountAge >= TimeSpan.Zero && accountAge <= TimeSpan.FromMinutes(5);
+            const string invalidCredentials = "Basic authentication failed";
+            var ip = Context.Connection.RemoteIpAddress?.ToString();
+            if (!isNewAccount && ip is not null && !await rateLimitService.Throttle(ZoneLimits.Login, ip))
+                return Fail(invalidCredentials);
+
+            if (user is null)
+                return Fail(invalidCredentials);
 
             var loggingContext = new UserService.CanLoginContext(user, baseUrl: Request.GetRequestBaseUrl());
-            if (!await userService.CanLogin(loggingContext))
-            {
-                return Fail($"Basic authentication failed: {loggingContext.Failures[0].Text.Value}");
-            }
-            if (user is null)
-                return Fail($"Basic authentication failed");
-            if (user.Fido2Credentials.Any())
-            {
-                return Fail("Cannot use Basic authentication when multi-factor is enabled.");
-            }
-            var result = await signInManager.CheckPasswordSignInAsync(user, password, true);
-            if (!result.Succeeded)
-                return Fail(result.ToString());
+            var canLogin = await userService.CanLogin(loggingContext);
+            var allowsBasic = isNewAccount || user.GetBlob()?.AllowGreenfieldBasicAuth is true;
+            var requiresTwoFactor = canLogin && allowsBasic && await signInManager.IsTwoFactorEnabledAsync(user);
+            var canUseBasic = canLogin && allowsBasic && !requiresTwoFactor;
+            if (isNewAccount && !canUseBasic && ip is not null && !await rateLimitService.Throttle(ZoneLimits.Login, ip))
+                return Fail(invalidCredentials);
+
+            if (!canUseBasic)
+                return Fail(invalidCredentials);
+
+            if (!(await signInManager.CheckPasswordSignInAsync(user, password, lockoutOnFailure: true)).Succeeded)
+                return Fail(invalidCredentials);
+
             var claims = new List<Claim>()
             {
                 new Claim(identityOptions.CurrentValue.ClaimsIdentity.UserIdClaimType, user.Id),

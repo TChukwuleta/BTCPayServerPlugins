@@ -9,11 +9,14 @@ using BTCPayServer.Plugins.Emails.Views;
 using BTCPayServer.Plugins.Emails.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Localization;
+using MailKit;
+using MailKit.Net.Smtp;
 using MimeKit;
+using NicolasDorier.RateLimits;
 
 namespace BTCPayServer.Plugins.Emails.Controllers;
 
-public abstract class UIEmailControllerBase(IStringLocalizer stringLocalizer) : Controller
+public abstract class UIEmailControllerBase(IStringLocalizer stringLocalizer, IRateLimitService rateLimitService) : Controller
 {
     public IStringLocalizer StringLocalizer { get; } = stringLocalizer;
 
@@ -27,6 +30,9 @@ public abstract class UIEmailControllerBase(IStringLocalizer stringLocalizer) : 
 
     protected virtual Task<EmailSettings> GetEmailSettingsForTest(Context ctx, EmailsViewModel viewModel)
         => Task.FromResult(viewModel.Settings);
+
+    protected virtual Task<SmtpClient> CreateSmtpClient(Context ctx, EmailSettings settings)
+        => settings.CreateSmtpClient(null);
 
     protected abstract Task SaveEmailSettings(Context ctx, EmailSettings settings, EmailsViewModel? viewModel = null);
     protected abstract IActionResult RedirectToEmailSettings(Context ctx);
@@ -42,12 +48,16 @@ public abstract class UIEmailControllerBase(IStringLocalizer stringLocalizer) : 
     {
         if (command == "Test")
         {
+            if (HttpContext.Connection.RemoteIpAddress is { } addr &&
+                !await rateLimitService.Throttle(ZoneLimits.SmtpTest, addr.ToString(), HttpContext.RequestAborted))
+                return new TooManyRequestsResult(ZoneLimits.SmtpTest);
+
             try
             {
                 if (model.PasswordSet)
                 {
                     var settings = await GetEmailSettings(ctx);
-                    model.Settings.Password = settings.Password;
+                    model.Settings.Password = settings.GetPasswordFor(model.Settings.Server);
                 }
 
                 model.Settings.Validate("Settings.", ModelState);
@@ -62,7 +72,7 @@ public abstract class UIEmailControllerBase(IStringLocalizer stringLocalizer) : 
                     ModelState.AddModelError(nameof(model.TestEmail), "Email settings are not complete.");
                     return await EmailSettingsCore(ctx);
                 }
-                using (var client = await settingsForTest.CreateSmtpClient())
+                using (var client = await CreateSmtpClient(ctx, settingsForTest))
                 using (var message = settingsForTest.CreateMailMessage(MailboxAddress.Parse(model.TestEmail), mess.Subject,
                            mess.Body, false))
                 {
@@ -113,8 +123,8 @@ public abstract class UIEmailControllerBase(IStringLocalizer stringLocalizer) : 
             }
 
             var oldSettings = await GetEmailSettings(ctx);
-            if (!string.IsNullOrEmpty(oldSettings.Password))
-                model.Settings.Password = oldSettings.Password;
+            if (oldSettings.GetPasswordFor(model.Settings.Server) is { Length: > 0 } password)
+                model.Settings.Password = password;
 
             await SaveEmailSettings(ctx, model.Settings, model);
             TempData[WellKnownTempData.SuccessMessage] = StringLocalizer["Email settings saved"].Value;

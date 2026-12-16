@@ -7,18 +7,11 @@ using Microsoft.AspNetCore.Mvc.ViewFeatures;
 
 namespace BTCPayServer.Components.AppTopItems;
 
-public class AppTopItems : ViewComponent
+public class AppTopItems(AppService appService) : ViewComponent
 {
-    private readonly AppService _appService;
-
-    public AppTopItems(AppService appService)
-    {
-        _appService = appService;
-    }
-
     public async Task<IViewComponentResult> InvokeAsync(string appId, string appType)
     {
-        var type = _appService.GetAppType(appType);
+        var type = appService.GetAppType(appType);
         if (type is not (IHasItemStatsAppType and AppBaseType appBaseType))
             return new HtmlContentViewComponentResult(new StringHtmlContent(string.Empty));
 
@@ -33,7 +26,7 @@ public class AppTopItems : ViewComponent
             return View(vm);
 
         var app = HttpContext.GetAppDataOrNull();
-        var entries = await _appService.GetItemStats(app);
+        var entries = await appService.GetItemStats(app);
         vm.SalesCount = entries.Select(e => e.SalesCount).ToList();
         vm.Entries = entries.Take(5).ToList();
         vm.AppType = app.AppType;

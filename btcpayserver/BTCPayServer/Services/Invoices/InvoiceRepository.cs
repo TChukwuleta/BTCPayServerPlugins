@@ -147,7 +147,7 @@ namespace BTCPayServer.Services.Invoices
             List<InvoiceEntity> invoices = new List<InvoiceEntity>();
             foreach (var row in rows)
             {
-                var jobj = JObject.Parse(row.invoice);
+                var jobj = JsonParser.ParseObject(row.invoice, 128);
                 jobj.Remove("Blob");
                 jobj["Blob2"] = jobj["Blob2"].ToString(Formatting.None);
                 var invoiceData = jobj.ToObject<InvoiceData>();
@@ -156,7 +156,7 @@ namespace BTCPayServer.Services.Invoices
                 invoiceData.Payments = new List<PaymentData>();
                 foreach (var payment in row.payments)
                 {
-                    jobj = JObject.Parse(payment);
+                    jobj = JsonParser.ParseObject(payment, 128);
                     jobj.Remove("Blob");
                     jobj["Blob2"] = jobj["Blob2"].ToString(Formatting.None);
                     var paymentData = jobj.ToObject<PaymentData>();
@@ -179,6 +179,7 @@ namespace BTCPayServer.Services.Invoices
                 .Where(s => s.InvoiceId == invoiceId)
                 .Select(s => s.Delivery)
                 .OrderByDescending(s => s.Timestamp)
+                .Take(30)
                 .ToListAsync();
         }
 
@@ -442,19 +443,12 @@ retry:
 
         public static void AddToTextSearch(ApplicationDbContext context, InvoiceData invoice, params string[] terms)
         {
-            var filteredTerms = terms.Where(t => !string.IsNullOrWhiteSpace(t)
-                && (invoice.InvoiceSearchData == null || invoice.InvoiceSearchData.All(data => data.Value != t)))
-                .Distinct()
-                .Select(s => new InvoiceSearchData() { InvoiceDataId = invoice.Id, Value = s.Truncate(512) });
+            var existingTerms = invoice.InvoiceSearchData?.Select(data => data.Value).ToHashSet() ?? new HashSet<string>();
+            var filteredTerms = terms.Where(t => !string.IsNullOrWhiteSpace(t))
+                .Select(t => t.Truncate(512))
+                .Where(existingTerms.Add)
+                .Select(s => new InvoiceSearchData() { InvoiceDataId = invoice.Id, Value = s });
             context.AddRange(filteredTerms);
-        }
-
-        public static void RemoveFromTextSearch(ApplicationDbContext context, InvoiceData invoice,
-            string term)
-        {
-            var query = context.InvoiceSearches.AsQueryable();
-            var filteredQuery = query.Where(st => st.InvoiceDataId.Equals(invoice.Id) && st.Value.Equals(term));
-            context.InvoiceSearches.RemoveRange(filteredQuery);
         }
 
         public async Task UpdateInvoiceStatus(string invoiceId, InvoiceState invoiceState)
@@ -541,35 +535,45 @@ retry:
             }
         }
 
-        public async Task<InvoiceEntity> UpdateInvoiceMetadata(string invoiceId, string storeId, JObject metadata)
+        [Obsolete("The storeId parameter is now ignored. This method is deprecated and will be removed in a future release.")]
+        public Task<InvoiceEntity> UpdateInvoiceMetadata(string invoiceId, string storeId, JObject metadata)
+            => UpdateInvoiceMetadata(invoiceId, metadata);
+
+        [Obsolete("This method replace the whole metadata, and thus is subject to racing condition issues. Use 'UpdateInvoiceMetadata(string invoiceId, string metadataKey, JToken metadataValue)' or 'UpdateInvoiceMetadata(string invoiceId, Func<InvoiceMetadata, InvoiceMetadata> modifyMetadata)' instead")]
+        public async Task<InvoiceEntity> UpdateInvoiceMetadata(string invoiceId, JObject metadata)
         {
-retry:
-            using (var context = _applicationDbContextFactory.CreateContext())
+            ArgumentNullException.ThrowIfNull(invoiceId);
+            ArgumentNullException.ThrowIfNull(metadata);
+            await UpdateInvoiceMetadata(invoiceId, _ => InvoiceMetadata.FromJObject(metadata));
+            return await GetInvoice(invoiceId);
+        }
+
+        /// <summary>
+        /// Updates the metadata of an invoice using a function that modifies the existing metadata.
+        /// This method handles concurrency conflicts automatically by retrying the operation.
+        /// </summary>
+        /// <param name="invoiceId">The unique identifier of the invoice to update.</param>
+        /// <param name="modifyMetadata">A function that takes the current InvoiceMetadata and returns the modified InvoiceMetadata. This function should not be null.</param>
+        /// <returns>A task representing the asynchronous operation.</returns>
+        /// <remarks>
+        /// This method retrieves the invoice, applies the modification function to its metadata,
+        /// and saves the changes. If a concurrency conflict occurs during save, the operation is automatically retried.
+        /// If the invoice is not found, the method returns without making any changes.
+        /// </remarks>
+        public async Task UpdateInvoiceMetadata(string invoiceId, Func<InvoiceMetadata, InvoiceMetadata> modifyMetadata)
+        {
+            ArgumentNullException.ThrowIfNull(invoiceId);
+            ArgumentNullException.ThrowIfNull(modifyMetadata);
+            retry:
+            await using (var context = _applicationDbContextFactory.CreateContext())
             {
                 var invoiceData = await GetInvoiceRaw(invoiceId, context);
-                if (invoiceData == null || (storeId != null &&
-                                            !invoiceData.StoreDataId.Equals(storeId,
-                                                StringComparison.InvariantCultureIgnoreCase)))
-                    return null;
+                if (invoiceData is null)
+                    return;
                 var blob = invoiceData.GetBlob();
-
-                var newMetadata = InvoiceMetadata.FromJObject(metadata);
-                var oldOrderId = blob.Metadata.OrderId;
-                var newOrderId = newMetadata.OrderId;
-
-                if (newOrderId != oldOrderId)
-                {
-                    if (oldOrderId != null && (newOrderId is null || !newOrderId.Equals(oldOrderId, StringComparison.InvariantCulture)))
-                    {
-                        RemoveFromTextSearch(context, invoiceData, oldOrderId);
-                    }
-                    if (newOrderId != null)
-                    {
-                        AddToTextSearch(context, invoiceData, new[] { newOrderId });
-                    }
-                }
-
-                blob.Metadata = newMetadata;
+                var initialMetadata = blob.Metadata;
+                var result = modifyMetadata(initialMetadata);
+                blob.Metadata = result;
                 invoiceData.SetBlob(blob);
                 try
                 {
@@ -579,11 +583,56 @@ retry:
                 {
                     goto retry;
                 }
-                return ToEntity(invoiceData);
             }
         }
+
+        /// <summary>
+        /// Updates a specific metadata key-value pair for an invoice using a direct SQL update.
+        /// This method is optimized for single-key updates and does not require loading the entire invoice blob.
+        /// </summary>
+        /// <param name="invoiceId">The unique identifier of the invoice to update. Cannot be null.</param>
+        /// <param name="metadataKey">The metadata key to update or remove. Cannot be null or whitespace.</param>
+        /// <param name="metadataValue">The value to set for the metadata key. If null, the key will be removed from the metadata.</param>
+        /// <returns>A task representing the asynchronous operation.</returns>
+        /// <remarks>
+        /// This method uses PostgreSQL's jsonb_set function to update metadata efficiently.
+        /// When metadataValue is null, the key is removed from the metadata object.
+        /// When metadataValue is provided, it is serialized to JSON and added/updated in the metadata.
+        /// </remarks>
+        public async Task UpdateInvoiceMetadata(string invoiceId, string metadataKey, object metadataValue)
+        {
+            ArgumentNullException.ThrowIfNull(invoiceId);
+            ArgumentNullException.ThrowIfNull(metadataKey);
+            if (string.IsNullOrWhiteSpace(metadataKey))
+                throw new ArgumentException("Metadata key must not be empty.", nameof(metadataKey));
+
+            await using var context = _applicationDbContextFactory.CreateContext();
+
+            var value = metadataValue is null ? null : JsonConvert.SerializeObject(metadataValue);
+            var sql = value is null
+                ? """
+                  UPDATE "Invoices"
+                  SET "Blob2" = jsonb_set(COALESCE("Blob2", '{}'::jsonb), '{metadata}', COALESCE("Blob2"->'metadata', '{}'::jsonb) - @metadataKey, true)
+                  WHERE "Id" = @invoiceId
+                  """
+                : """
+                  UPDATE "Invoices"
+                  SET "Blob2" = jsonb_set(COALESCE("Blob2", '{}'::jsonb), '{metadata}', COALESCE("Blob2"->'metadata', '{}'::jsonb) || jsonb_build_object(@metadataKey, @value::jsonb), true)
+                  WHERE "Id" = @invoiceId
+                  """;
+
+            await context.Database.GetDbConnection().ExecuteAsync(sql, new
+            {
+                invoiceId,
+                metadataKey,
+                value
+            });
+        }
+
         public async Task<bool> MarkInvoiceStatus(string invoiceId, InvoiceStatus status)
         {
+            var retriesRemaining = 2;
+retry:
             using (var context = _applicationDbContextFactory.CreateContext())
             {
                 var invoiceData = await GetInvoiceRaw(invoiceId, context);
@@ -615,16 +664,20 @@ retry:
                         return false;
                 }
 
+                var previousStatus = invoiceData.GetInvoiceState().Status;
                 invoiceData.Status = status.ToString();
                 invoiceData.ExceptionStatus = InvoiceExceptionStatus.Marked.ToString();
+                var invoiceEvent = new InvoiceEvent(ToEntity(invoiceData), eventName) { PreviousStatus = previousStatus };
                 try
                 {
                     await context.SaveChangesAsync();
                 }
-                finally
+                catch (DbUpdateConcurrencyException) when (retriesRemaining > 0)
                 {
-                    _eventAggregator.Publish(new InvoiceEvent(ToEntity(invoiceData), eventName));
+                    retriesRemaining--;
+                    goto retry;
                 }
+                _eventAggregator.Publish(invoiceEvent);
             }
 
             return true;
@@ -636,6 +689,8 @@ retry:
             var res = await GetInvoiceRaw(id, context, includeAddressData);
             return res == null ? null : ToEntity(res);
         }
+
+        [Obsolete("This method is deprecated and will be removed in a future release.")]
         public async Task<InvoiceEntity[]> GetInvoices(string[] invoiceIds)
         {
             var invoiceIdSet = invoiceIds.ToHashSet();
@@ -654,7 +709,8 @@ retry:
             IQueryable<InvoiceData> query =
                     dbContext
                     .Invoices
-                    .Include(o => o.Payments);
+                    .Include(o => o.Payments)
+                    .AsSplitQuery();
             if (includeAddressData)
                 query = query.Include(o => o.AddressInvoices);
             query = query.Where(i => i.Id == id);
@@ -798,10 +854,9 @@ retry:
                 query = query.Where(i => unusual == (i.Status == "Invalid" || !string.IsNullOrEmpty(i.ExceptionStatus)));
             }
 
-            if (queryObject.OrderByDesc)
-                query = query.OrderByDescending(q => q.Created);
-            else
-                query = query.OrderBy(q => q.Created);
+            query = queryObject.OrderByDesc
+                ? query.OrderByDescending(q => q.Created).ThenByDescending(q => q.Id)
+                : query.OrderBy(q => q.Created).ThenBy(q => q.Id);
 
             if (queryObject.Skip != null)
                 query = query.Skip(queryObject.Skip.Value);
@@ -819,7 +874,7 @@ retry:
         {
             await using var context = _applicationDbContextFactory.CreateContext();
             var query = GetInvoiceQuery(context, queryObject);
-            query = query.Include(o => o.Payments);
+            query = query.Include(o => o.Payments).AsSplitQuery();
             if (queryObject.IncludeAddresses)
                 query = query.Include(o => o.AddressInvoices);
             if (queryObject.IncludeRefunds)
@@ -1064,8 +1119,9 @@ retry:
         public bool IncludeRefunds { get; set; }
         public bool OrderByDesc { get; set; } = true;
 
-        public void FillFromSearchText(SearchString fs, int timezoneOffset)
+        public void FillFromSearchText(SearchString fs)
         {
+            var p = fs.GetDateRange(TimeZoneInfo.Utc);
             TextSearch = fs.TextSearch;
             Unusual = fs.GetFilterBool("unusual");
             IncludeArchived = fs.GetFilterBool("includearchived") ?? false;
@@ -1074,8 +1130,8 @@ retry:
             StoreId = fs.GetFilterArray("storeid");
             ItemCode = fs.GetFilterArray("itemcode");
             OrderId = fs.GetFilterArray("orderid");
-            StartDate = fs.GetFilterDate("startdate", timezoneOffset);
-            EndDate = fs.GetFilterDate("enddate", timezoneOffset);
+            StartDate = p.StartDate;
+            EndDate = p.EndDate;
         }
     }
 

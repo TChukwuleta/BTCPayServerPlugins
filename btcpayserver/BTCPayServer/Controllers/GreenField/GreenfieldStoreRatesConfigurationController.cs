@@ -10,6 +10,7 @@ using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Rating;
+using BTCPayServer.Security.Greenfield;
 using BTCPayServer.Services.Rates;
 using BTCPayServer.Services.Stores;
 using Microsoft.AspNetCore.Authorization;
@@ -39,7 +40,7 @@ namespace BTCPayServer.Controllers.GreenField
             _storeRepository = storeRepository;
         }
 
-        [HttpGet("")]
+        [LegacyRoute("GET", "")]
         [HttpGet("primary")]
         [Authorize(Policy = Policies.CanViewStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
         public IActionResult GetStoreRateConfiguration()
@@ -82,7 +83,7 @@ namespace BTCPayServer.Controllers.GreenField
             StoreRateConfiguration configuration)
         => UpdateStoreRateConfigurationCore(configuration, true);
 
-        [HttpPut("")]
+        [LegacyRoute("PUT", "")]
         [HttpPut("primary")]
         [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
         public Task<IActionResult> UpdateStoreRateConfiguration(
@@ -126,6 +127,13 @@ namespace BTCPayServer.Controllers.GreenField
         {
             var data = HttpContext.GetStoreData();
             var storeBlob = data.GetStoreBlob();
+            if (RateQueryLimits.IsExceeded(currencyPair is { Length: > 0 }
+                    ? currencyPair
+                    : storeBlob.DefaultCurrencyPairs.Select(pair => pair.ToString())))
+            {
+                ModelState.AddModelError(nameof(currencyPair), RateQueryLimits.Error);
+                return this.CreateValidationError(ModelState);
+            }
             // Fallback or not, the preview will be the same
             var blob = storeBlob.GetOrCreateRateSettings(true);
             var parsedCurrencyPairs = new HashSet<CurrencyPair>();

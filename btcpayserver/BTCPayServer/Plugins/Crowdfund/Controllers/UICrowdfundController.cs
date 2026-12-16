@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,6 +24,7 @@ using BTCPayServer.Services.Apps;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Rates;
 using BTCPayServer.Services.Stores;
+using BTCPayServer.Storage.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Cors;
 using Microsoft.AspNetCore.Mvc;
@@ -44,12 +46,13 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
         EventAggregator eventAggregator,
         UriResolver uriResolver,
         StoreRepository storeRepository,
-        IFileService fileService,
+        FileService fileService,
         UIInvoiceController invoiceController,
         FormDataService formDataService,
         IStringLocalizer stringLocalizer,
         CrowdfundAppType appType,
-        Safe safe)
+        Safe safe,
+        IRateLimitService rateLimitService)
         : Controller
     {
         public FormDataService FormDataService { get; } = formDataService;
@@ -59,6 +62,7 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
         [HttpGet("/apps/{appId}/crowdfund")]
         [XFrameOptions(XFrameOptionsAttribute.XFrameOptions.Unset)]
         [DomainMappingConstraint(CrowdfundAppType.AppType)]
+        [Storefront]
         public async Task<IActionResult> ViewCrowdfund(string appId)
         {
             var app = await appService.GetApp(appId, CrowdfundAppType.AppType, true);
@@ -93,9 +97,13 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
         [IgnoreAntiforgeryToken]
         [EnableCors(CorsPolicies.All)]
         [DomainMappingConstraint(CrowdfundAppType.AppType)]
-        [RateLimitsFilter(ZoneLimits.PublicInvoices, Scope = RateLimitsScope.RemoteAddress)]
+        [Storefront]
         public async Task<IActionResult> ContributeToCrowdfund(string appId, ContributeToCrowdfund request, string formResponse = null, CancellationToken cancellationToken = default)
         {
+            // Throttled here rather than with a filter, as CrowdfundHub.CreateInvoice and CrowdfundFormSubmit call this action directly
+            if (await Throttle(cancellationToken))
+                return new TooManyRequestsResult(ZoneLimits.PublicInvoices);
+
             var app = await appService.GetApp(appId, CrowdfundAppType.AppType, true);
 
             if (app == null)
@@ -108,6 +116,13 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
             {
                 return NotFound("Crowdfund is not currently active");
             }
+
+            if (request.Email?.Length > LengthLimits.MaxEmailLength)
+                return NotFound("Email is too long");
+            if (request.RedirectUrl?.Length > LengthLimits.MaxUrlLength)
+                return NotFound("Redirect URL is too long");
+            if (formResponse?.Length > LengthLimits.MaxCheckoutJsonLength)
+                return NotFound("Form response is too long");
 
             var info = await GetAppInfo(appId);
             if (!isAdmin &&
@@ -161,40 +176,42 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
 
             if (settings.FormId is not null)
             {
-                var formData = await FormDataService.GetForm(settings.FormId);
+                var formData = await FormDataService.GetCheckoutForm(app.StoreDataId, settings.FormId);
                 if (formData is not null)
                 {
                     formResponseJObject = TryParseJObject(formResponse) ?? new JObject();
                     var form = Form.Parse(formData.Config);
                     FormDataService.SetValues(form, formResponseJObject);
+                    var amtField = form.GetFieldByFullName($"{FormDataService.InvoiceParameterPrefix}amount");
+                    if (amtField is null)
+                    {
+                        amtField = new Field
+                        {
+                            Name = $"{FormDataService.InvoiceParameterPrefix}amount",
+                            Type = "hidden",
+                            Constant = true
+                        };
+                        form.Fields.Add(amtField);
+                    }
+                    amtField.Value = price?.ToString(CultureInfo.InvariantCulture);
                     if (!FormDataService.Validate(form, ModelState))
                     {
                         // someone tried to bypass validation
                         return RedirectToAction(nameof(ViewCrowdfund), new { appId });
                     }
-
-
-                    var amtField = form.GetFieldByFullName($"{FormDataService.InvoiceParameterPrefix}amount");
-                    if (amtField is null)
-                    {
-                        form.Fields.Add(new Field
-                        {
-                            Name = $"{FormDataService.InvoiceParameterPrefix}amount",
-                            Type = "hidden",
-                            Value = price?.ToString(),
-                            Constant = true
-                        });
-                    }
-                    else
-                    {
-                        amtField.Value = price?.ToString();
-                    }
                     formResponseJObject = FormDataService.GetValues(form);
 
-                    var invoiceRequest = FormDataService.GenerateInvoiceParametersFromForm(form);
-                    if (invoiceRequest.Amount is not null)
+                    try
                     {
-                        price = invoiceRequest.Amount.Value;
+                        var invoiceRequest = FormDataService.GenerateInvoiceParametersFromForm(form);
+                        if (invoiceRequest.Amount is not null)
+                        {
+                            price = invoiceRequest.Amount.Value;
+                        }
+                    }
+                    catch (FormatException e)
+                    {
+                        return BadRequest(e.Message);
                     }
                 }
             }
@@ -244,8 +261,7 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
 
                 if (request.RedirectToCheckout)
                 {
-                    return RedirectToAction(nameof(UIInvoiceController.Checkout), "UIInvoice",
-                        new { invoiceId = invoice.Id });
+                    return this.RedirectToInvoiceCheckout(invoice.Id);
                 }
 
                 return Ok(invoice.Id);
@@ -260,7 +276,7 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
         {
             try
             {
-                return JObject.Parse(posData);
+                return JsonParser.ParseObject(posData);
             }
             catch
             {
@@ -271,6 +287,7 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
         [HttpGet("/apps/{appId}/crowdfund/form")]
         [IgnoreAntiforgeryToken]
         [XFrameOptions(XFrameOptionsAttribute.XFrameOptions.Unset)]
+        [Storefront]
         public async Task<IActionResult> CrowdfundForm(string appId, decimal? amount=0, string choiceKey="")
         {
             var app = await appService.GetApp(appId, CrowdfundAppType.AppType);
@@ -278,7 +295,7 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
                 return NotFound();
 
             var settings = app.GetSettings<CrowdfundSettings>();
-            var formData = await FormDataService.GetForm(settings.FormId);
+            var formData = await FormDataService.GetCheckoutForm(app.StoreDataId, settings.FormId);
             if (formData is null)
             {
                 return RedirectToAction(nameof(ViewCrowdfund), new { appId });
@@ -310,6 +327,7 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
         [HttpPost("/apps/{appId}/crowdfund/form/submit")]
         [IgnoreAntiforgeryToken]
         [XFrameOptions(XFrameOptionsAttribute.XFrameOptions.Unset)]
+        [Storefront]
         public async Task<IActionResult> CrowdfundFormSubmit(string appId, decimal amount, string choiceKey, FormViewModel viewModel)
         {
             var app = await appService.GetApp(appId, CrowdfundAppType.AppType);
@@ -317,7 +335,7 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
                 return NotFound();
 
             var settings = app.GetSettings<CrowdfundSettings>();
-            var formData = await FormDataService.GetForm(settings.FormId);
+            var formData = await FormDataService.GetCheckoutForm(app.StoreDataId, settings.FormId);
             if (formData is null)
             {
                 return RedirectToAction(nameof(ViewCrowdfund));
@@ -348,9 +366,12 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
                     ViewCrowdfundViewModel = appInfo
                 };
 
-                return ContributeToCrowdfund(appId, req, formResponse: FormDataService.GetValues(form).ToString()).Result;
+                return await ContributeToCrowdfund(appId, req, formResponse: FormDataService.GetValues(form).ToString());
             }
 
+            viewModel.AspController = nameof(UICrowdfundController).TrimEnd("Controller", StringComparison.InvariantCulture);
+            viewModel.AspAction = nameof(CrowdfundFormSubmit);
+            viewModel.RouteParameters = new Dictionary<string, string> { { "appId", appId }, { "amount", amount.ToString() }, { "choiceKey", choiceKey } };
             viewModel.FormName = formData.Name;
             viewModel.Form = form;
 
@@ -381,7 +402,6 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
                 EnforceTargetAmount = settings.EnforceTargetAmount,
                 StartDate = settings.StartDate,
                 HtmlMetaTags= settings.HtmlMetaTags,
-                Language = settings.HtmlLang,
                 TargetCurrency = settings.TargetCurrency,
                 MainImageUrl = settings.MainImageUrl == null ? null : await uriResolver.Resolve(Request.GetAbsoluteRootUri(), settings.MainImageUrl),
                 Description = settings.Description,
@@ -390,9 +410,7 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
                 NotificationUrl = settings.NotificationUrl,
                 Tagline = settings.Tagline,
                 PerksTemplate = settings.PerksTemplate,
-                DisqusEnabled = settings.DisqusEnabled,
                 SoundsEnabled = settings.SoundsEnabled,
-                DisqusShortname = settings.DisqusShortname,
                 AnimationsEnabled = settings.AnimationsEnabled,
                 ResetEveryAmount = settings.ResetEveryAmount,
                 ResetEvery = resetEvery,
@@ -424,6 +442,7 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
                 return NotFound();
 
             vm.AppId = app.Id;
+            vm.StoreId = app.StoreDataId;
             vm.TargetCurrency = await GetStoreDefaultCurrentIfEmpty(app.StoreDataId, vm.TargetCurrency);
             if (currencies.GetCurrencyData(vm.TargetCurrency, false) == null)
                 ModelState.AddModelError(nameof(vm.TargetCurrency), "Invalid currency");
@@ -446,14 +465,26 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
                 vm.ResetEvery = nameof(CrowdfundResetEvery.Never);
             }
 
-            if (Enum.Parse<CrowdfundResetEvery>(vm.ResetEvery) != CrowdfundResetEvery.Never && !vm.StartDate.HasValue)
+            if (!Enum.TryParse<CrowdfundResetEvery>(vm.ResetEvery, out var resetEvery) || !Enum.IsDefined(resetEvery))
+            {
+                ModelState.AddModelError(nameof(vm.ResetEvery), "Invalid reset period");
+                resetEvery = CrowdfundResetEvery.Never;
+            }
+
+            if (resetEvery != CrowdfundResetEvery.Never && !vm.StartDate.HasValue)
             {
                 ModelState.AddModelError(nameof(vm.StartDate), "A start date is needed when the goal resets every X amount of time");
             }
 
-            if (Enum.Parse<CrowdfundResetEvery>(vm.ResetEvery) != CrowdfundResetEvery.Never && vm.ResetEveryAmount <= 0)
+            if (resetEvery != CrowdfundResetEvery.Never && vm.ResetEveryAmount <= 0)
             {
                 ModelState.AddModelError(nameof(vm.ResetEveryAmount), "You must reset the goal at a minimum of 1");
+            }
+
+            if (resetEvery != CrowdfundResetEvery.Never && vm.StartDate is { } startDate && vm.ResetEveryAmount > 0 &&
+                !CrowdfundSettings.TryGetNextResetDate(startDate, resetEvery, vm.ResetEveryAmount, out _))
+            {
+                ModelState.AddModelError(nameof(vm.ResetEveryAmount), "The reset interval exceeds the supported date range");
             }
 
             if (vm.StartDate != null && vm.EndDate != null && DateTime.Compare((DateTime)vm.StartDate, (DateTime)vm.EndDate) > 0)
@@ -513,7 +544,6 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
                 StartDate = vm.StartDate?.ToUniversalTime(),
                 TargetCurrency = vm.TargetCurrency,
                 HtmlMetaTags= safe.RawMeta(vm.HtmlMetaTags, out wasHtmlModified),
-                HtmlLang = vm.Language,
                 Description = vm.Description,
                 EndDate = vm.EndDate?.ToUniversalTime(),
                 TargetAmount = vm.TargetAmount,
@@ -521,12 +551,10 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
                 NotificationUrl = vm.NotificationUrl,
                 Tagline = vm.Tagline,
                 PerksTemplate = vm.PerksTemplate,
-                DisqusEnabled = vm.DisqusEnabled,
                 SoundsEnabled = vm.SoundsEnabled,
-                DisqusShortname = vm.DisqusShortname,
                 AnimationsEnabled = vm.AnimationsEnabled,
                 ResetEveryAmount = vm.ResetEveryAmount,
-                ResetEvery = Enum.Parse<CrowdfundResetEvery>(vm.ResetEvery),
+                ResetEvery = resetEvery,
                 DisplayPerksValue = vm.DisplayPerksValue,
                 DisplayPerksRanking = vm.DisplayPerksRanking,
                 SortPerksByPopularity = vm.SortPerksByPopularity,
@@ -587,6 +615,10 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
 
         private string GetUserId() => User.GetIdOrNull();
 
+        private async Task<bool> Throttle(CancellationToken cancellationToken) =>
+            HttpContext.Connection is { RemoteIpAddress: { } addr } &&
+            !await rateLimitService.Throttle(ZoneLimits.PublicInvoices, addr.ToString(), cancellationToken);
+
         private async Task<ViewCrowdfundViewModel> GetAppInfo(string appId)
         {
             var app1 = await appService.GetApp(appId, CrowdfundAppType.AppType, true);
@@ -598,7 +630,7 @@ namespace BTCPayServer.Plugins.Crowdfund.Controllers
             if (info is not null)
             {
                 info.StoreBranding = await StoreBrandingViewModel.CreateAsync(Request, uriResolver, app1.StoreData.GetStoreBlob());
-                info.HubPath = AppHub.GetHubPath(Request);
+                info.HubPath = CrowdfundHub.GetHubPath(Request);
                 info.SimpleDisplay = Request.Query.ContainsKey("simple");
             }
             return info;

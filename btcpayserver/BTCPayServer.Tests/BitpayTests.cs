@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -6,14 +7,21 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
+using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
+using BTCPayServer.Configuration;
 using BTCPayServer.Events;
+using BTCPayServer.Plugins.Bitpay;
 using BTCPayServer.Plugins.Bitpay.Controllers;
 using BTCPayServer.Plugins.Bitpay.Models;
 using BTCPayServer.Plugins.Bitpay.Security;
 using BTCPayServer.Plugins.Bitpay.Views;
+using BTCPayServer.Services;
+using BTCPayServer.Services.Stores;
 using BTCPayServer.Views.Stores;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using NBitcoin;
 using NBitcoin.DataEncoders;
 using NBitcoin.Payment;
@@ -26,47 +34,6 @@ namespace BTCPayServer.Tests;
 [Collection(nameof(NonParallelizableCollectionDefinition))]
 public class BitpayTests(ITestOutputHelper log) : UnitTestBase(log)
 {
-       [Fact]
-       [Trait("Integration", "Integration")]
-        public async Task CanThrowBitpay404Error()
-        {
-            using var tester = CreateServerTester();
-            await tester.StartAsync();
-            var user = tester.NewAccount();
-            await user.GrantAccessAsync();
-            user.RegisterDerivationScheme("BTC");
-
-            var invoice = await user.BitPay.CreateInvoiceAsync(
-                new Invoice()
-                {
-                    Buyer = new Buyer() { email = "test@fwf.com" },
-                    Price = 5000.0m,
-                    Currency = "USD",
-                    PosData = "posData",
-                    OrderId = "orderId",
-                    ItemDesc = "Some description",
-                    FullNotifications = true
-                }, Facade.Merchant);
-
-            try
-            {
-                await user.BitPay.GetInvoiceAsync(invoice.Id + "123");
-            }
-            catch (BitPayException ex)
-            {
-                Assert.Equal("Object not found", ex.Errors.First());
-            }
-
-            var req = new HttpRequestMessage(HttpMethod.Get, "/invoices/Cy9jfK82eeEED1T3qhwF3Y");
-            req.Headers.TryAddWithoutValidation("Authorization", "Basic dGVzdA==");
-            req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
-            var result = await tester.PayTester.HttpClient.SendAsync(req);
-            Assert.Equal(HttpStatusCode.Unauthorized, result.StatusCode);
-            var err = await result.Content.ReadAsStringAsync();
-            var errModel = JsonConvert.DeserializeObject<BitpayErrorsModel>(err);
-            Assert.Equal("ApiKey authentication failed", errModel.Errors[0].Error);
-        }
-
         [Fact]
         [Trait("Integration", "Integration")]
         public async Task CanUseServerInitiatedPairingCode()
@@ -94,15 +61,64 @@ public class BitpayTests(ITestOutputHelper log) : UnitTestBase(log)
 
         [Fact]
         [Trait("Integration", "Integration")]
+        public async Task LegacyAccessTokensRequirePermission()
+        {
+            using var tester = CreateServerTester();
+            await tester.StartAsync();
+            var owner = tester.NewAccount();
+            await owner.GrantAccessAsync();
+            var storeRepository = tester.PayTester.GetService<StoreRepository>();
+            var legacyAccessTokensOnly = new StoreRoleId(owner.StoreId, "Legacy access tokens only");
+            await storeRepository.AddOrUpdateStoreRole(legacyAccessTokensOnly, [BitpayPolicies.CanManageLegacyAccessTokens]);
+
+            async Task<TestAccount> AddMember(StoreRoleId role)
+            {
+                var member = tester.NewAccount();
+                await member.RegisterAsync();
+                Assert.IsType<StoreRepository.AddOrUpdateStoreUserResult.Success>(
+                    await storeRepository.AddOrUpdateStoreUser(owner.StoreId, member.UserId, role));
+                return member;
+            }
+
+            async Task<bool> CanManageLegacyAccessTokens(TestAccount account)
+            {
+                var controller = account.GetController<UIStoresTokenController>();
+                var authorizationService = controller.HttpContext.RequestServices.GetRequiredService<IAuthorizationService>();
+                return (await authorizationService.AuthorizeAsync(controller.User, owner.StoreId, BitpayPolicies.CanManageLegacyAccessTokens)).Succeeded;
+            }
+
+            Assert.True(await CanManageLegacyAccessTokens(owner));
+            Assert.True(await CanManageLegacyAccessTokens(await AddMember(StoreRoleId.Manager)));
+            Assert.True(await CanManageLegacyAccessTokens(await AddMember(legacyAccessTokensOnly)));
+            Assert.False(await CanManageLegacyAccessTokens(await AddMember(StoreRoleId.Employee)));
+
+            // Guests can view store settings, but not the store's access tokens.
+            var guest = await AddMember(StoreRoleId.Guest);
+            Assert.False(await CanManageLegacyAccessTokens(guest));
+            var guestController = guest.GetController<UIStoresTokenController>();
+            Assert.IsType<RedirectToActionResult>(await guestController.CreateToken());
+            Assert.IsType<ChallengeResult>(await guestController.CreateToken2(new CreateTokenViewModel
+            {
+                Label = "guest",
+                StoreId = owner.StoreId
+            }));
+        }
+
+        [Fact]
+        [Trait("Integration", "Integration")]
         public async Task CanSendIPN()
         {
             using var callbackServer = new CustomServer();
             using var tester = CreateServerTester();
+            tester.PayTester.DisableSSRFProtection = true;
             await tester.StartAsync();
             var acc = tester.NewAccount();
             await acc.GrantAccessAsync();
             acc.RegisterDerivationScheme("BTC");
             await acc.ModifyGeneralSettings(p => p.SpeedPolicy = SpeedPolicy.LowSpeed);
+            var invoiceEvents = new ConcurrentQueue<InvoiceEvent>();
+            using var subscription = tester.PayTester.GetService<EventAggregator>()
+                .Subscribe<InvoiceEvent>(evt => invoiceEvents.Enqueue(evt));
             var invoice = await acc.BitPay.CreateInvoiceAsync(new Invoice
             {
                 Price = 5.0m,
@@ -159,6 +175,15 @@ public class BitpayTests(ITestOutputHelper log) : UnitTestBase(log)
             }
             var invoice2 = await acc.BitPay.GetInvoiceAsync(invoice.Id);
             Assert.NotNull(invoice2);
+            var events = invoiceEvents.Where(evt => evt.InvoiceId == invoice.Id).ToArray();
+            Assert.Null(Assert.Single(events, evt => evt.Name == InvoiceEvent.Created).PreviousStatus);
+            Assert.Null(Assert.Single(events, evt => evt.Name == InvoiceEvent.ReceivedPayment).PreviousStatus);
+            Assert.Equal(InvoiceStatus.New,
+                Assert.Single(events, evt => evt.Name == InvoiceEvent.PaidInFull).PreviousStatus);
+            Assert.Equal(InvoiceStatus.Processing,
+                Assert.Single(events, evt => evt.Name == InvoiceEvent.Confirmed).PreviousStatus);
+            Assert.Equal(InvoiceStatus.Processing,
+                Assert.Single(events, evt => evt.Name == InvoiceEvent.Completed).PreviousStatus);
         }
 
         [Fact]
@@ -259,36 +284,6 @@ public class BitpayTests(ITestOutputHelper log) : UnitTestBase(log)
             var resp = await client.SendAsync(req);
             resp.EnsureSuccessStatusCode();
 
-            // Can generate API Key
-            var repo = tester.PayTester.GetService<TokenRepository>();
-            Assert.Empty(await repo.GetLegacyAPIKeys(user.StoreId));
-            Assert.IsType<RedirectToActionResult>(await user.GetController<UIStoresTokenController>()
-                .GenerateAPIKey(user.StoreId));
-
-            var apiKey = Assert.Single(await repo.GetLegacyAPIKeys(user.StoreId));
-            ///////
-
-            // Generating a new one remove the previous
-            Assert.IsType<RedirectToActionResult>(await user.GetController<UIStoresTokenController>()
-                .GenerateAPIKey(user.StoreId));
-            var apiKey2 = Assert.Single(await repo.GetLegacyAPIKeys(user.StoreId));
-            Assert.NotEqual(apiKey, apiKey2);
-            ////////
-
-            apiKey = apiKey2;
-
-            // Can create an invoice with this new API Key
-            var message = new HttpRequestMessage(HttpMethod.Post,
-                tester.PayTester.ServerUri.AbsoluteUri + "invoices");
-            message.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic",
-                Encoders.Base64.EncodeData(Encoders.ASCII.DecodeData(apiKey)));
-            var invoice = new Invoice() { Price = 5000.0m, Currency = "USD" };
-            message.Content = new StringContent(JsonConvert.SerializeObject(invoice), Encoding.UTF8,
-                "application/json");
-            var result = await client.SendAsync(message);
-            result.EnsureSuccessStatusCode();
-            /////////////////////
-
             // Have error 403 with a bad signature
             client = new HttpClient();
             var mess =
@@ -299,7 +294,7 @@ public class BitpayTests(ITestOutputHelper log) : UnitTestBase(log)
             mess.Headers.Add("x-identity",
                 "04b4d82095947262dd70f94c0a0e005ec3916e3f5f2181c176b8b22a52db22a8c436c4703f43a9e8884104854a11e1eb30df8fdf116e283807a1f1b8fe4c182b99");
             mess.Method = HttpMethod.Get;
-            result = await client.SendAsync(mess);
+            var result = await client.SendAsync(mess);
             Assert.Equal(HttpStatusCode.Unauthorized, result.StatusCode);
 
             //
@@ -353,6 +348,26 @@ public class BitpayTests(ITestOutputHelper log) : UnitTestBase(log)
                         "application/json"),
                 });
             Assert.Equal(200, (int)response.StatusCode);
+
+            TestLogs.LogInformation("Invalid redirect URL = 400");
+            response = await tester.PayTester.HttpClient.SendAsync(
+                new HttpRequestMessage(HttpMethod.Post, $"invoices?storeId={user.StoreId}")
+                {
+                    Content = new StringContent("{\"Price\": 5000, \"currency\": \"USD\", \"redirectURL\": \"javascript:void(0)\"}", Encoding.UTF8,
+                        "application/json"),
+                });
+            Assert.Equal(400, (int)response.StatusCode);
+            Assert.Contains("absolute HTTP or HTTPS", await response.Content.ReadAsStringAsync());
+
+            TestLogs.LogInformation("Relative redirect URL = 400");
+            response = await tester.PayTester.HttpClient.SendAsync(
+                new HttpRequestMessage(HttpMethod.Post, $"invoices?storeId={user.StoreId}")
+                {
+                    Content = new StringContent("{\"Price\": 5000, \"currency\": \"USD\", \"redirectURL\": \"/relative\"}", Encoding.UTF8,
+                        "application/json"),
+                });
+            Assert.Equal(400, (int)response.StatusCode);
+            Assert.Contains("absolute HTTP or HTTPS", await response.Content.ReadAsStringAsync());
         }
 
         [Fact]

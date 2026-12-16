@@ -13,7 +13,8 @@ namespace BTCPayServer.Plugins.Bitpay.Security
         Partial,
         Complete,
         ReusedKey,
-        Expired
+        Expired,
+        ReusedCode
     }
 
     public class TokenRepository
@@ -34,52 +35,6 @@ namespace BTCPayServer.Plugins.Bitpay.Security
                 .ToArrayAsync())
                 .Select(p => CreateTokenEntity(p))
                 .ToArray();
-        }
-
-        public async Task<String> GetStoreIdFromAPIKey(string apiKey)
-        {
-            using var ctx = _Factory.CreateContext();
-            return await ctx.ApiKeys.Where(o => o.Id == apiKey).Select(o => o.StoreId).FirstOrDefaultAsync();
-        }
-
-        public async Task GenerateLegacyAPIKey(string storeId)
-        {
-            // It is legacy support and Bitpay generate string of unknown format, trying to replicate them
-            // as good as possible. The string below got generated for me.
-            var chars = "ERo0vkBMOYhyU0ZHvirCplbLDIGWPdi1ok77VnW7QdE";
-            var generated = new char[chars.Length];
-            for (int i = 0; i < generated.Length; i++)
-            {
-                generated[i] = chars[(int)(RandomUtils.GetUInt32() % generated.Length)];
-            }
-
-            using var ctx = _Factory.CreateContext();
-            var existing = await ctx.ApiKeys.Where(o => o.StoreId == storeId && o.Type == APIKeyType.Legacy).ToListAsync();
-            if (existing.Any())
-            {
-                ctx.ApiKeys.RemoveRange(existing);
-            }
-            ctx.ApiKeys.Add(new APIKeyData() { Id = new string(generated), StoreId = storeId });
-            await ctx.SaveChangesAsync().ConfigureAwait(false);
-        }
-
-        public async Task RevokeLegacyAPIKeys(string storeId)
-        {
-            var keys = await GetLegacyAPIKeys(storeId);
-            if (!keys.Any())
-            {
-                return;
-            }
-
-            using var ctx = _Factory.CreateContext();
-            ctx.ApiKeys.RemoveRange(keys.Select(s => new APIKeyData() { Id = s }));
-            await ctx.SaveChangesAsync();
-        }
-
-        public async Task<string[]> GetLegacyAPIKeys(string storeId)
-        {
-            using var ctx = _Factory.CreateContext();
-            return await ctx.ApiKeys.Where(o => o.StoreId == storeId && o.Type == APIKeyType.Legacy).Select(c => c.Id).ToArrayAsync();
         }
 
         private BitTokenEntity CreateTokenEntity(PairedSINData data)
@@ -128,28 +83,36 @@ namespace BTCPayServer.Plugins.Bitpay.Security
             return CreatePairingCodeEntity(pairingCode);
         }
 
-        public async Task<PairingResult> PairWithStoreAsync(string pairingCodeId, string storeId)
-        {
-            using var ctx = _Factory.CreateContext();
-            var pairingCode = await ctx.PairingCodes.FindAsync(pairingCodeId);
-            if (pairingCode == null || pairingCode.Expiration < DateTimeOffset.UtcNow)
-                return PairingResult.Expired;
-            pairingCode.StoreDataId = storeId;
-            var result = await ActivateIfComplete(ctx, pairingCode);
-            await ctx.SaveChangesAsync();
-            return result;
-        }
+        public Task<PairingResult> PairWithStoreAsync(string pairingCodeId, string storeId)
+            => PairAsync(pairingCodeId, storeId: storeId);
 
-        public async Task<PairingResult> PairWithSINAsync(string pairingCodeId, string sin)
+        public Task<PairingResult> PairWithSINAsync(string pairingCodeId, string sin)
+            => PairAsync(pairingCodeId, sin: sin);
+
+        private async Task<PairingResult> PairAsync(string pairingCodeId, string storeId = null, string sin = null)
         {
-            using var ctx = _Factory.CreateContext();
-            var pairingCode = await ctx.PairingCodes.FindAsync(pairingCodeId);
-            if (pairingCode == null || pairingCode.Expiration < DateTimeOffset.UtcNow)
-                return PairingResult.Expired;
-            pairingCode.SIN = sin;
-            var result = await ActivateIfComplete(ctx, pairingCode);
-            await ctx.SaveChangesAsync();
-            return result;
+            await using var strategyCtx = _Factory.CreateContext();
+            return await strategyCtx.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+            {
+                await using var ctx = _Factory.CreateContext();
+                await using var tx = await ctx.Database.BeginTransactionAsync();
+                var pairingCode = await ctx.PairingCodes.FromSqlInterpolated(
+                    $"""SELECT * FROM "PairingCodes" WHERE "Id" = {pairingCodeId} FOR UPDATE""").SingleOrDefaultAsync();
+                if (pairingCode == null || pairingCode.Expiration < DateTimeOffset.UtcNow)
+                    return PairingResult.Expired;
+                if ((storeId is not null && !string.IsNullOrEmpty(pairingCode.StoreDataId) && pairingCode.StoreDataId != storeId) ||
+                    (sin is not null && !string.IsNullOrEmpty(pairingCode.SIN) && pairingCode.SIN != sin))
+                    return PairingResult.ReusedCode;
+
+                if (storeId is not null)
+                    pairingCode.StoreDataId = storeId;
+                if (sin is not null)
+                    pairingCode.SIN = sin;
+                var result = await ActivateIfComplete(ctx, pairingCode);
+                await ctx.SaveChangesAsync();
+                await tx.CommitAsync();
+                return result;
+            });
         }
 
 

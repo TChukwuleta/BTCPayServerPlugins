@@ -1,11 +1,15 @@
+using System;
 using System.Linq;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions;
+using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.Events;
 using BTCPayServer.HostedServices;
 using BTCPayServer.Payments;
+using BTCPayServer.Security.Greenfield;
 using BTCPayServer.Services;
+using BTCPayServer.Services.Invoices;
 using Dapper;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -37,6 +41,52 @@ namespace BTCPayServer.Tests
             {
                 await task;
             }
+        }
+
+        [Fact]
+        public async Task MarkInvoiceStatusReportsFailures()
+        {
+            var tester = CreateDBTester();
+            await tester.MigrateUntil();
+            var events = tester.CreateEventAggregator();
+            var invoiceRepository = tester.GetInvoiceRepository(events);
+            await using var ctx = tester.CreateContext();
+            var conn = ctx.Database.GetDbConnection();
+            foreach (var (id, status) in new[] { ("New1", InvoiceStatus.New), ("Settled1", InvoiceStatus.Settled), ("Failing1", InvoiceStatus.New) })
+            {
+                var data = new BTCPayServer.Data.InvoiceData { Id = id, Created = DateTimeOffset.UtcNow, Status = status.ToString(), Currency = "USD" };
+                data.SetBlob(new InvoiceEntity { Id = id, Currency = "USD", InvoiceTime = DateTimeOffset.UtcNow, Status = status });
+                ctx.Invoices.Add(data);
+            }
+            await ctx.SaveChangesAsync();
+
+            var published = new System.Collections.Generic.List<InvoiceEvent>();
+            using var sub = events.Subscribe<InvoiceEvent>(e => published.Add(e));
+
+            // Transition not allowed: reported as false, nothing published
+            Assert.False(await invoiceRepository.MarkInvoiceStatus("Settled1", InvoiceStatus.Settled));
+            Assert.Empty(published);
+
+            // Allowed transition: true, published once
+            Assert.True(await invoiceRepository.MarkInvoiceStatus("New1", InvoiceStatus.Settled));
+            var completed = Assert.Single(published);
+            Assert.Equal(InvoiceEvent.MarkedCompleted, completed.Name);
+            Assert.Equal(InvoiceStatus.New, completed.PreviousStatus);
+            published.Clear();
+
+            Assert.True(await invoiceRepository.MarkInvoiceStatus("New1", InvoiceStatus.Invalid));
+            var invalid = Assert.Single(published);
+            Assert.Equal(InvoiceEvent.MarkedInvalid, invalid.Name);
+            Assert.Equal(InvoiceStatus.Settled, invalid.PreviousStatus);
+            published.Clear();
+
+            // The save fails: the exception reaches the caller and no event is published
+            await conn.ExecuteAsync("""
+                CREATE FUNCTION fail_invoice_update() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'update refused'; END; $$ LANGUAGE plpgsql;
+                CREATE TRIGGER fail_invoice_update BEFORE UPDATE ON "Invoices" FOR EACH ROW EXECUTE FUNCTION fail_invoice_update();
+                """);
+            await Assert.ThrowsAnyAsync<Exception>(() => invoiceRepository.MarkInvoiceStatus("Failing1", InvoiceStatus.Settled));
+            Assert.Empty(published);
         }
 
         [Fact]
@@ -304,6 +354,59 @@ namespace BTCPayServer.Tests
         }
 
         [Fact]
+        public async Task CanMigrateApiKeys()
+        {
+            const string apiKey = "2683feeddb2277ce5f18e9ea2eb665aaec2bf700";
+            const string permission = "btcpay.store.canviewstoresettings";
+            const string permissionSuffix = "-btcpay.store.canviewstoresettings:Da7u4vBajRTAYg";
+            const string expectedHash = "ac79f0e4b7e453b6417eed4a13af18338128272fe35f758f0fa82e51ab204f86";
+            const string expectedApiKeyId = "akid_6f83c19078b05351";
+
+            var tester = CreateDBTester();
+            await tester.MigrateUntil("20260904133933_hardenapikey");
+            await using (var ctx = tester.CreateContext())
+            {
+                await ctx.Database.GetDbConnection().ExecuteAsync("""
+                    INSERT INTO "ApiKeys" ("Id", "Type", "Label", "Blob", "Blob2")
+                    VALUES (@apiKey, 1, 'New', '\x'::bytea, CAST(@blob AS JSONB));
+
+                    INSERT INTO "ApiKeyPermissionUsages" ("Id", "ApiKey", "Permission", "LastUsed", "UsageCount")
+                    VALUES (@usageId, @apiKey, @permission, '2026-05-01 16:47:11.537205+00', 1);
+
+                    INSERT INTO "ApiKeyPermissionUsages" ("Id", "ApiKey", "Permission", "LastUsed", "UsageCount")
+                    VALUES ('orphan-permission', 'orphan-api-key', @permission, '2026-05-01 16:47:11.537205+00', 1);
+                    """, new
+                {
+                    apiKey,
+                    usageId = apiKey + permissionSuffix,
+                    permission,
+                    blob = "{\"permissions\":[\"btcpay.store.canviewstoresettings:Da7u4vBajRTAYg\"]}"
+                });
+            }
+
+            await tester.CompleteMigrations();
+
+            var selector = new APIKeyRepository.Selector.ByApiKey(apiKey);
+            Assert.Equal(expectedHash, selector.GetHash());
+            Assert.Equal(expectedApiKeyId, selector.GetId());
+
+            await using (var ctx = tester.CreateContext())
+            {
+                var migratedApiKey = await ctx.ApiKeys.SingleAsync();
+                Assert.Equal(expectedApiKeyId, migratedApiKey.Id);
+                Assert.Equal(expectedHash, migratedApiKey.Hash);
+                Assert.Equal("2683fe", migratedApiKey.Prefix);
+                Assert.Null(migratedApiKey.Key);
+                Assert.Null(migratedApiKey.CreatedAt);
+                Assert.Null(migratedApiKey.ExpiresAt);
+
+                var usage = await ctx.ApiKeyPermissionUsages.SingleAsync();
+                Assert.Equal(expectedApiKeyId, usage.ApiKeyId);
+                Assert.Equal(expectedApiKeyId + permissionSuffix, usage.Id);
+            }
+        }
+
+        [Fact]
         public async Task CanMigratePendingTransactionIds()
         {
             var tester = CreateDBTester();
@@ -330,27 +433,6 @@ namespace BTCPayServer.Tests
                 Assert.Null(pendingTransaction.TransactionId);
             }
         }
-
-        [Fact]
-        public async Task CanMigrateInvoiceAddresses()
-        {
-            var tester = CreateDBTester();
-            await tester.MigrateUntil("20240919085726_refactorinvoiceaddress");
-            await using var ctx = tester.CreateContext();
-            var conn = ctx.Database.GetDbConnection();
-            await conn.ExecuteAsync("INSERT INTO \"Invoices\" (\"Id\", \"Created\") VALUES ('i', NOW())");
-            await conn.ExecuteAsync(
-                "INSERT INTO \"AddressInvoices\" VALUES ('aaa#BTC', 'i'),('bbb','i'),('ccc#BTC_LNU', 'i'),('ddd#XMR_MoneroLike', 'i'),('eee#ZEC_ZcashLike', 'i')");
-            await tester.CompleteMigrations();
-            foreach (var v in new[] { ("aaa", "BTC-CHAIN"), ("bbb", "BTC-CHAIN"), ("ddd", "XMR-CHAIN") , ("eee", "ZEC-CHAIN") })
-            {
-                var ok = await conn.ExecuteScalarAsync<bool>("SELECT 't'::BOOLEAN FROM \"AddressInvoices\" WHERE \"Address\"=@a AND \"PaymentMethodId\"=@b", new { a = v.Item1, b = v.Item2 });
-                Assert.True(ok);
-            }
-            var notok = await conn.ExecuteScalarAsync<bool>("SELECT 't'::BOOLEAN FROM \"AddressInvoices\" WHERE \"Address\"='ccc'");
-            Assert.False(notok);
-        }
-
 
     }
 }

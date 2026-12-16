@@ -147,7 +147,7 @@ namespace BTCPayServer.Controllers
             return RedirectToAction(nameof(ListRoles));
         }
 
-        [HttpGet("server/roles/{role}/default")]
+        [HttpPost("server/roles/{role}/default")]
         public async Task<IActionResult> SetDefaultRole(string role)
         {
             var resolved = await _StoreRepository.ResolveStoreRoleId(null, role);
@@ -169,6 +169,7 @@ public class UpdateRoleViewModel
 {
     [Required]
     [Display(Name = "Role")]
+    [FromForm]
     public string Role { get; set; }
 
     [Display(Name = "Permissions")] public HashSet<string> Permissions { get; set; } = new();

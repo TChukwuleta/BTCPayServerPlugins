@@ -1,3 +1,4 @@
+#nullable enable
 
 using System;
 using System.Collections.Concurrent;
@@ -8,6 +9,7 @@ using System.IO;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Reflection;
 using System.Security.Claims;
@@ -22,7 +24,6 @@ using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Abstractions.Services;
-using BTCPayServer.BIP78.Sender;
 using BTCPayServer.Configuration;
 using BTCPayServer.Data;
 using BTCPayServer.HostedServices;
@@ -50,6 +51,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using NBitcoin;
 using NBitcoin.Payment;
 using NBitcoin.RPC;
@@ -57,6 +59,7 @@ using NBXplorer.DerivationStrategy;
 using NBXplorer.Models;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Npgsql.EntityFrameworkCore.PostgreSQL.Infrastructure;
 using InvoiceCryptoInfo = BTCPayServer.Services.Invoices.InvoiceCryptoInfo;
 
 namespace BTCPayServer
@@ -169,7 +172,7 @@ namespace BTCPayServer
                 // Extract fingerprint and account key path from export formats that contain them.
                 // Possible formats: [fingerprint/account_key_path]xpub, [fingerprint]xpub, xpub
                 HDFingerprint? rootFingerprint = null;
-                KeyPath accountKeyPath = null;
+                KeyPath? accountKeyPath = null;
                 var derivationRegex = new Regex(@"^(?:\[(\w+)(?:\/(.*?))?\])?(\w+)$", RegexOptions.IgnoreCase);
                 var match = derivationRegex.Match(xpub.Trim());
                 if (match.Success)
@@ -195,7 +198,7 @@ namespace BTCPayServer
                 {
                     derivationSchemeSettings.AccountKeySettings[0].RootFingerprint = rootFingerprint;
                 }
-                if (accountKeyPath != null && derivationSchemeSettings.AccountKeySettings[0].AccountKeyPath == null)
+                if (accountKeyPath is not null && derivationSchemeSettings.AccountKeySettings[0].AccountKeyPath == null)
                 {
                     derivationSchemeSettings.AccountKeySettings[0].AccountKeyPath = accountKeyPath;
                 }
@@ -231,17 +234,15 @@ namespace BTCPayServer
         /// </summary>
         /// <param name="uriString">The Uri string.</param>
         /// <returns>Unescaped back slash Uri string.</returns>
-        public static string UnescapeBackSlashUriString(string uriString)
+        public static string? UnescapeBackSlashUriString(string? uriString)
         {
             if (uriString == null)
-            {
                 return null;
-            }
             return uriString.Replace("%2f", "%2F").Replace("%2F", "/");
         }
         public static bool IsValidEmail(this string email)
         {
-            if (string.IsNullOrEmpty(email))
+            if (string.IsNullOrEmpty(email) || email.Length > LengthLimits.MaxEmailLength)
             {
                 return false;
             }
@@ -249,24 +250,13 @@ namespace BTCPayServer
             return MailboxAddressValidator.TryParse(email, out var ma) && ma.ToString() == ma.Address;
         }
 
-        public static bool TryGetPayjoinEndpoint(this BitcoinUrlBuilder bip21, out Uri endpoint)
-        {
-            endpoint = bip21.UnknownParameters.TryGetValue($"{PayjoinClient.BIP21EndpointKey}", out var uri) ? new Uri(uri, UriKind.Absolute) : null;
-            return endpoint != null;
-        }
-
-        [Obsolete("Use GetServerUri(this ILightningClient client, string connectionString) instead")]
-        public static Uri GetServerUri(this ILightningClient client) => GetServerUri(client, client.ToString());
-        public static Uri GetServerUri(this ILightningClient client, string connectionString)
+        public static Uri? GetServerUri(this ILightningClient client, string connectionString)
         {
             if (client is IExtendedLightningClient { ServerUri: { } uri })
                 return uri;
-            var kv = client.ExtractValues(connectionString);
+            var kv = ExtractValues(connectionString);
             return !kv.TryGetValue("server", out var server) ? null : new Uri(server, UriKind.Absolute);
         }
-
-        [Obsolete("Use GetDisplayName(this ILightningClient client, string connectionString) instead")]
-        public static string GetDisplayName(this ILightningClient client) => GetDisplayName(client, client.ToString());
 
         public static string GetDisplayName(this ILightningClient client, string connectionString)
             => client switch
@@ -276,81 +266,13 @@ namespace BTCPayServer
                 EclairLightningClient => "Eclair",
                 PhoenixdLightningClient => "Phoenix",
                 IExtendedLightningClient { DisplayName: { } n } => n,
-                _ when client.ExtractValues(connectionString).TryGetValue("type", out var t) => t,
+                _ when ExtractValues(connectionString).TryGetValue("type", out var t) => t,
                 _ => client.GetType().Name
             };
 
-        private static bool TryParseLegacy(string str, out Dictionary<string, string> connectionString)
-        {
-            if (str.StartsWith("/"))
-            {
-                str = "unix:" + str;
-            }
-
-            Dictionary<string, string> dictionary = new Dictionary<string, string>();
-            connectionString = null;
-            if (!Uri.TryCreate(str, UriKind.Absolute, out Uri result))
-            {
-                return false;
-            }
-
-            if (!new string[4] { "unix", "tcp", "http", "https" }.Contains(result.Scheme))
-            {
-                return false;
-            }
-
-            if (result.Scheme == "unix")
-            {
-                str = result.AbsoluteUri.Substring("unix:".Length);
-                while (str.Length >= 1 && str[0] == '/')
-                {
-                    str = str.Substring(1);
-                }
-
-                result = new Uri("unix://" + str, UriKind.Absolute);
-                dictionary.Add("type", "clightning");
-            }
-
-            if (result.Scheme == "tcp")
-            {
-                dictionary.Add("type", "clightning");
-            }
-
-            if (result.Scheme == "http" || result.Scheme == "https")
-            {
-                string[] array = result.UserInfo.Split(':');
-                if (string.IsNullOrEmpty(result.UserInfo) || array.Length != 2)
-                {
-                    return false;
-                }
-
-                dictionary.Add("type", "charge");
-                dictionary.Add("username", array[0]);
-                dictionary.Add("password", array[1]);
-                if (result.Scheme == "http")
-                {
-                    dictionary.Add("allowinsecure", "true");
-                }
-            }
-            else if (!string.IsNullOrEmpty(result.UserInfo))
-            {
-                return false;
-            }
-
-            dictionary.Add("server", new UriBuilder(result)
-            {
-                UserName = "",
-                Password = ""
-            }.Uri.ToString());
-            connectionString = dictionary;
-            return true;
-        }
-
-        static Dictionary<string, string> ExtractValues(this ILightningClient client, string connectionString)
+        internal static Dictionary<string, string> ExtractValues(string connectionString)
         {
             ArgumentNullException.ThrowIfNull(connectionString);
-            if (TryParseLegacy(connectionString, out var legacy))
-                return legacy;
             string[] source = connectionString.Split(new char[1] { ';' }, StringSplitOptions.RemoveEmptyEntries);
             var kv = new Dictionary<string, string>();
             foreach (string item in source.Select((string p) => p.Trim()))
@@ -365,24 +287,28 @@ namespace BTCPayServer
             return kv;
         }
 
-        [Obsolete("Use IsSafe(this ILightningClient client, string connectionString) instead")]
-        public static bool IsSafe(this ILightningClient client) => IsSafe(client, client.ToString());
-        public static bool IsSafe(this ILightningClient client, string connectionString)
+        internal static bool HasLightningConnectionType(string connectionString)
         {
-            var kv = client.ExtractValues(connectionString);
-            if (kv.TryGetValue("cookiefilepath", out _)  ||
-                kv.TryGetValue("macaroondirectorypath", out _)  ||
-                kv.TryGetValue("macaroonfilepath", out _) )
-                return false;
+            var values = ExtractValues(connectionString);
+            return values.TryGetValue("type", out var type) && !string.IsNullOrWhiteSpace(type);
+        }
 
+        public static bool IsSafeLightningConnectionString(string connectionString)
+        {
+            var kv = ExtractValues(connectionString);
+            if (kv.Keys.Any(k => k.EndsWith("filepath", StringComparison.OrdinalIgnoreCase) || k.EndsWith("directorypath", StringComparison.OrdinalIgnoreCase)))
+                return false;
+            if (kv.ContainsKey("certthumbprint"))
+                return false;
             if (!kv.TryGetValue("server", out var server))
-            {
-                return true;
-            }
+                return false;
             var uri = new Uri(server, UriKind.Absolute);
             if (uri.Scheme.Equals("unix", StringComparison.OrdinalIgnoreCase))
                 return false;
             if (!Utils.TryParseEndpoint(uri.DnsSafeHost, 80, out _))
+                return false;
+            if (!IPAddress.TryParse(uri.DnsSafeHost, out _) &&
+                uri.Scheme is not ("http" or "https"))
                 return false;
             return !IsLocalNetwork(uri.DnsSafeHost);
         }
@@ -422,6 +348,20 @@ namespace BTCPayServer
             {
                 return value;
             }
+        }
+
+        public static decimal RoundDown(decimal value, int precision)
+        {
+            for (int i = 0; i < precision; i++)
+            {
+                value = value * 10m;
+            }
+            value = Math.Floor(value);
+            for (int i = 0; i < precision; i++)
+            {
+                value = value / 10m;
+            }
+            return value;
         }
 
         public static IServiceCollection AddUIExtension(this IServiceCollection services, string location, string partialViewName)
@@ -478,25 +418,57 @@ namespace BTCPayServer
             where TDbContext : DbContext
             where TMigration : MigrationBase<TDbContext>
         {
-            services.TryAddSingleton<IMigrationExecutor, MigrationExecutor<TDbContext>>();
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IMigrationExecutor, MigrationExecutor<TDbContext>>());
             services.AddSingleton<MigrationBase<TDbContext>, TMigration>();
             return services;
         }
 
-        public static IServiceCollection AddPolicyDefinitions(this IServiceCollection services, params PolicyDefinition[] definitions)
+        /// <summary>
+        /// Registers a plugin-owned database context and applies its migrations during startup.
+        /// Call this before registering data migrations for the context.
+        /// </summary>
+        public static IServiceCollection AddPluginDbContext<TDbContext>(this IServiceCollection services)
+            where TDbContext : BasePluginDbContext<TDbContext>
+        => services.AddPluginDbContext<TDbContext>(migrationHistoryTableName: null);
+
+        /// <summary>
+        /// Registers a plugin-owned database context and applies its migrations during startup.
+        /// Call this before registering data migrations for the context.
+        /// </summary>
+        public static IServiceCollection AddPluginDbContext<TDbContext>(
+            this IServiceCollection services,
+            string? migrationHistoryTableName,
+            Action<NpgsqlDbContextOptionsBuilder>? npgsqlOptionsAction = null)
+            where TDbContext : DbContext
+        {
+            services.AddDbContextFactory<TDbContext>((provider, builder) =>
+            {
+                var options = provider.GetRequiredService<IOptions<DatabaseOptions>>();
+                builder.UseBTCPayServerDatabase(
+                    options.Value.ConnectionString,
+                    migrationHistoryTableName ?? PluginDatabaseAttribute.GetMigrationHistoryTableName(typeof(TDbContext)),
+                    npgsqlOptionsAction);
+            });
+            services.TryAddEnumerable(
+                ServiceDescriptor.Singleton<IMigrationExecutor, DbContextMigrationExecutor<TDbContext>>());
+            return services;
+        }
+
+        public static IServiceCollection AddPolicyDefinitions(this IServiceCollection services, params PolicyDefinition?[]? definitions)
         {
             if (definitions == null)
                 return services;
             foreach (var definition in definitions)
             {
-                if (definition != null)
+                if (definition is not null)
                     services.AddSingleton(definition);
             }
             var strings = definitions
+                .OfType<PolicyDefinition>()
                 .SelectMany(d => new[] {d.Display?.Title, d.Display?.Description, d.ScopeDisplay?.Title, d.ScopeDisplay?.Description})
                 .Where(d => d is not null)
                 .ToArray();
-            services.AddDefaultTranslations(strings);
+            services.AddDefaultTranslations(strings!);
             return services;
         }
 
@@ -515,7 +487,7 @@ namespace BTCPayServer
             finally { try { webSocket.Dispose(); } catch { } }
         }
 
-        public static async Task<GetMempoolInfoResponse> GetMempoolInfo(this RPCClient rpc, CancellationToken cancellationToken)
+        public static async Task<GetMempoolInfoResponse?> GetMempoolInfo(this RPCClient rpc, CancellationToken cancellationToken)
         {
             var mempoolInfo = await rpc.SendCommandAsync(new RPCRequest("getmempoolinfo", [])
             {
@@ -582,17 +554,15 @@ namespace BTCPayServer
                 .Where(p => p is not null);
         }
 
-        public static async Task<Dictionary<uint256, TransactionResult>> GetTransactions(this BTCPayWallet client, uint256[] hashes, bool includeOffchain = false, CancellationToken cts = default(CancellationToken))
+        public static async Task<Dictionary<uint256, TransactionResult>> GetTransactions(this BTCPayWallet client, uint256[] hashes, CancellationToken cts = default(CancellationToken))
         {
             hashes = hashes.Distinct().ToArray();
-            var transactions = hashes
-                                        .Select(async o => await client.GetTransactionAsync(o, includeOffchain, cts))
-                                        .ToArray();
+            var transactions = hashes.Select(o => client.GetTransactionAsync(o, cts)).ToArray();
             await Task.WhenAll(transactions).ConfigureAwait(false);
             return transactions.Select(t => t.Result).Where(t => t != null).ToDictionary(o => o.Transaction.GetHash());
         }
 
-        public static async Task<PSBT> UpdatePSBT(this ExplorerClientProvider explorerClientProvider, DerivationSchemeSettings derivationSchemeSettings, PSBT psbt)
+        public static async Task<PSBT?> UpdatePSBT(this ExplorerClientProvider explorerClientProvider, DerivationSchemeSettings derivationSchemeSettings, PSBT psbt)
         {
             var result = await explorerClientProvider.GetExplorerClient(psbt.Network.NetworkSet.CryptoCode).UpdatePSBTAsync(new UpdatePSBTRequest()
             {
@@ -618,7 +588,7 @@ namespace BTCPayServer
             });
         }
 
-        public static void SetHeader(this HttpResponse resp, string name, string value)
+        public static void SetHeader(this HttpResponse resp, string name, string? value)
         {
             var existing = resp.Headers[name].FirstOrDefault();
             if (existing != null && value == null)
@@ -630,6 +600,7 @@ namespace BTCPayServer
         public static bool IsLocalNetwork(string server)
         {
             ArgumentNullException.ThrowIfNull(server);
+            server = server.TrimEnd('.');
             if (Uri.CheckHostName(server) == UriHostNameType.Dns)
             {
                 return server.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) ||
@@ -639,9 +610,58 @@ namespace BTCPayServer
             }
             if (IPAddress.TryParse(server, out var ip))
             {
-                return ip.IsLocal() || ip.IsRFC1918();
+                return !IsPublicAddress(ip);
             }
             return false;
+        }
+
+        private static bool IsPublicAddress(IPAddress ip)
+        {
+            if (ip.IsIPv4MappedToIPv6)
+                ip = ip.MapToIPv4();
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                var bytes = ip.GetAddressBytes();
+                // Scope IDs must not make loopback or unspecified addresses appear public.
+                ip = new IPAddress(bytes);
+                // Classify the embedded IPv4 address in the well-known NAT64 prefix.
+                if (bytes is [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, ..])
+                    return IsPublicAddress(new IPAddress(bytes.AsSpan(12)));
+                // The local-use NAT64 prefix can use different IPv4 embedding layouts.
+                if (bytes is [0x00, 0x64, 0xff, 0x9b, 0x00, 0x01, ..])
+                    return false;
+                // Classify the IPv4 address embedded in deprecated IPv4-compatible addresses (::a.b.c.d).
+                // This also covers :: and ::1, which embed 0.0.0.0 and 0.0.0.1.
+                if (bytes is [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ..])
+                    return IsPublicAddress(new IPAddress(bytes.AsSpan(12)));
+                // Classify the IPv4 address embedded in 6to4 addresses (2002:aabb:ccdd::/48).
+                if (bytes is [0x20, 0x02, ..])
+                    return IsPublicAddress(new IPAddress(bytes.AsSpan(2, 4)));
+                return !IPAddress.IPv6Any.Equals(ip) &&
+                       !IPAddress.IPv6Loopback.Equals(ip) &&
+                       !ip.IsIPv6LinkLocal &&
+                       !ip.IsIPv6SiteLocal &&
+                       !ip.IsIPv6Multicast &&
+                       !(bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x02 && bytes[4] == 0x00 && bytes[5] == 0x00) &&
+                       !(bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8) &&
+                       !(bytes[0] == 0x3f && bytes[1] == 0xff && (bytes[2] & 0xf0) == 0) &&
+                       (bytes[0] & 0xfe) != 0xfc;
+            }
+
+            if (ip.AddressFamily != AddressFamily.InterNetwork)
+                return false;
+            var b = ip.GetAddressBytes();
+            return b[0] is not (0 or 10 or 127) &&
+                   !(b[0] == 100 && b[1] is >= 64 and <= 127) &&
+                   !(b[0] == 169 && b[1] == 254) &&
+                   !(b[0] == 172 && b[1] is >= 16 and <= 31) &&
+                   !(b[0] == 192 && b[1] == 0 && b[2] == 0) &&
+                   !(b[0] == 192 && b[1] == 0 && b[2] == 2) &&
+                   !(b[0] == 192 && b[1] == 168) &&
+                   !(b[0] == 198 && b[1] is 18 or 19) &&
+                   !(b[0] == 198 && b[1] == 51 && b[2] == 100) &&
+                   !(b[0] == 203 && b[1] == 0 && b[2] == 113) &&
+                   b[0] < 224;
         }
 #nullable enable
         public static LNURLPayPaymentHandler GetLNURLHandler(this PaymentMethodHandlerDictionary handlers, BTCPayNetwork network)
@@ -724,7 +744,7 @@ namespace BTCPayServer
         {
             if (uri == null || !uri.IsAbsoluteUri)
                 return false;
-            return uri.DnsSafeHost.EndsWith(".onion", StringComparison.OrdinalIgnoreCase);
+            return NetworkExtensions.IsOnionHost(uri.DnsSafeHost);
         }
 
         public static UserPrefsCookie GetUserPrefsCookie(this HttpContext ctx)
@@ -914,7 +934,7 @@ namespace BTCPayServer
         }
 
         public static string RemoveUserInfo(this Uri uri)
-        => string.IsNullOrEmpty(uri.UserInfo) ? uri.ToString() : uri.ToString().Replace(uri.UserInfo, "***");
+        => string.IsNullOrEmpty(uri.UserInfo) ? uri.ToString() : new UriBuilder(uri) { UserName = "***", Password = "" }.Uri.ToString();
 
         public static void SetStatusLoginResult(this ITempDataDictionary tempData, UserService.CanLoginContext loginContext)
         {
@@ -952,7 +972,7 @@ namespace BTCPayServer
             var defaultSettings = BTCPayDefaultSettings.GetDefaultSettings(networkType);
             dataDirectories.DataDir = configuration["datadir"] ?? defaultSettings.DefaultDataDirectory;
             dataDirectories.PluginDir = configuration["plugindir"] ?? defaultSettings.DefaultPluginDirectory;
-            dataDirectories.StorageDir = Path.Combine(dataDirectories.DataDir, Storage.Services.Providers.FileSystemStorage.FileSystemFileProviderService.LocalStorageDirectoryName);
+            dataDirectories.StorageDir = Path.Combine(dataDirectories.DataDir, Storage.Services.FileService.LocalStorageDirectoryName);
             dataDirectories.TempStorageDir = Path.Combine(dataDirectories.StorageDir, "tmp");
             dataDirectories.TempDir = Path.Combine(dataDirectories.DataDir, "tmp");
             dataDirectories.LangsDir = Path.Combine(dataDirectories.DataDir, "Langs");

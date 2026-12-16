@@ -6,11 +6,14 @@ using System.Linq;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Abstractions.Extensions;
+using BTCPayServer.Client;
 using BTCPayServer.Data;
+using BTCPayServer.Events;
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Multisig.Models;
 using BTCPayServer.Plugins.Multisig.Services;
 using BTCPayServer.Plugins.Wallets;
+using BTCPayServer.Services;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Stores;
 using BTCPayServer.Services.Wallets;
@@ -27,17 +30,28 @@ namespace BTCPayServer.Plugins.Multisig.Controllers;
 [Area(MultisigPlugin.Area)]
 public class UIMultisigWalletsController(
     StoreRepository storeRepository,
+    IAuthorizationService authorizationService,
     ExplorerClientProvider explorerProvider,
     BTCPayWalletProvider walletProvider,
     MultisigService multisigService,
     MultisigNotificationService multisigNotificationService,
+    CallbackGenerator callbackGenerator,
     PaymentMethodHandlerDictionary paymentMethodHandlerDictionary,
+    EventAggregator eventAggregator,
     IStringLocalizer stringLocalizer) : Controller
 {
     public IStringLocalizer StringLocalizer { get; } = stringLocalizer;
 
     private static bool IsSupportedCryptoCode(string? cryptoCode) =>
         string.Equals(cryptoCode, "BTC", StringComparison.OrdinalIgnoreCase);
+
+    private async Task<bool> CanSetupMultisigWallet(StoreData store, string cryptoCode)
+    {
+        if (!multisigService.HasOnChainWallet(store, cryptoCode))
+            return true;
+
+        return (await authorizationService.AuthorizeAsync(User, store.Id, Policies.CanModifyStoreSettings)).Succeeded;
+    }
 
     [HttpGet("{storeId}/onchain/{cryptoCode}/import/multisig")]
     public async Task<IActionResult> SetupMultisig(string storeId, string cryptoCode)
@@ -48,6 +62,9 @@ public class UIMultisigWalletsController(
 
         if (!IsSupportedCryptoCode(vm.CryptoCode))
             return NotFound();
+
+        if (!await CanSetupMultisigWallet(HttpContext.GetStoreData(), vm.CryptoCode))
+            return Forbid();
 
         await multisigService.PopulateSetupViewModel(vm);
         return View(vm);
@@ -62,6 +79,9 @@ public class UIMultisigWalletsController(
 
         if (!IsSupportedCryptoCode(vm.CryptoCode))
             return NotFound();
+
+        if (!await CanSetupMultisigWallet(store, vm.CryptoCode))
+            return Forbid();
 
         var selectedIds = (vm.MultisigParticipantUserIds ?? Array.Empty<string>())
             .Where(id => !string.IsNullOrWhiteSpace(id))
@@ -127,7 +147,7 @@ public class UIMultisigWalletsController(
                         UserId = selectedId
                     })
                 .ToList(),
-            RequestBaseUrl = HttpContext.Request.GetRequestBaseUrl()
+            RequestBaseUrl = callbackGenerator.GetRequestBaseUrl()
         };
 
         await multisigService.SavePendingMultisigSetup(pending);
@@ -148,6 +168,9 @@ public class UIMultisigWalletsController(
         if (pending is null)
             return NotFound();
 
+        if (!await CanSetupMultisigWallet(store, pending.CryptoCode))
+            return Forbid();
+
         vm.StoreId = pending.StoreId;
         vm.CryptoCode = pending.CryptoCode;
         vm.MultisigRequestId = pending.RequestId;
@@ -156,53 +179,15 @@ public class UIMultisigWalletsController(
         if (network is null)
             return NotFound();
 
+        if (await ValidateSignersReady(pending) is { } error)
+            return error;
+
         return vm.Confirmation
-            ? await ConfirmMultisigSetup(vm, store, network)
-            : await FinalizeMultisigRequest(pending, network);
+            ? await ConfirmMultisigSetup(vm, store, network, pending)
+            : FinalizeMultisigRequest(pending, network);
     }
 
-    private async Task<IActionResult> ConfirmMultisigSetup(MultisigSetupViewModel vm, StoreData store, BTCPayNetwork network)
-    {
-        if (string.IsNullOrEmpty(vm.MultisigRequestId))
-        {
-            ModelState.AddModelError(nameof(vm.MultisigRequestId), StringLocalizer["The multisig request was not found or has expired."].Value);
-            return View("MultisigConfirm", vm);
-        }
-
-        var pending = await multisigService.GetPendingMultisigSetupContext(vm.StoreId, vm.MultisigRequestId);
-        if (pending is null)
-        {
-            ModelState.AddModelError(nameof(vm.MultisigRequestId), StringLocalizer["The multisig request was not found or has expired."].Value);
-            return View("MultisigConfirm", vm);
-        }
-
-        var strategy = pending.GetDiredivationSchemeSettings(network);
-        var wallet = walletProvider.GetWallet(network);
-        if (wallet is null)
-        {
-            ModelState.AddModelError(nameof(vm.MultisigRequestId), StringLocalizer["Wallet is not available."].Value);
-            return View("MultisigConfirm", vm);
-        }
-
-        await wallet.TrackAsync(strategy.AccountDerivation);
-        var paymentMethodId = PaymentTypes.CHAIN.GetPaymentMethodId(network.CryptoCode);
-        store.SetPaymentMethodConfig(paymentMethodHandlerDictionary[paymentMethodId], strategy);
-        var storeBlob = store.GetStoreBlob();
-        storeBlob.SetExcluded(paymentMethodId, false);
-        store.SetStoreBlob(storeBlob);
-        await storeRepository.UpdateStore(store);
-
-        var finalizedPendingSetting = await multisigService.GetPendingMultisigSetupContext(vm.StoreId, vm.MultisigRequestId);
-        if (finalizedPendingSetting is not null)
-        {
-            await multisigService.DeletePendingMultisigSetup(vm.StoreId, vm.MultisigRequestId);
-            multisigNotificationService.PublishWalletCreatedEvent(finalizedPendingSetting);
-        }
-        TempData[WellKnownTempData.SuccessMessage] = StringLocalizer["Wallet settings for {0} have been updated.", network.CryptoCode].Value;
-        return RedirectToAction(nameof(BTCPayServer.Controllers.UIStoreOnChainWalletsController.WalletSettings), "UIStoreOnChainWallets", new { area = WalletsPlugin.Area, storeId = vm.StoreId, cryptoCode = vm.CryptoCode });
-    }
-
-    private async Task<IActionResult> FinalizeMultisigRequest(MultisigSetupData pending, BTCPayNetwork network)
+    private async Task<IActionResult?> ValidateSignersReady(MultisigSetupData pending)
     {
         if (pending.Participants.Count != pending.TotalSigners || pending.Participants.Any(p => string.IsNullOrWhiteSpace(p.AccountKey)))
         {
@@ -218,7 +203,37 @@ public class UIMultisigWalletsController(
             return RedirectToMultisigSetup(pending.RequestId);
         }
 
-        var strategy = pending.GetDiredivationSchemeSettings(network);
+        return null;
+    }
+
+    private async Task<IActionResult> ConfirmMultisigSetup(MultisigSetupViewModel vm, StoreData store, BTCPayNetwork network, MultisigSetupData pending)
+    {
+        var strategy = pending.GetDerivationSchemeSettings(network);
+        var wallet = walletProvider.GetWallet(network);
+        if (wallet is null)
+        {
+            ModelState.AddModelError(nameof(vm.MultisigRequestId), StringLocalizer["Wallet is not available."].Value);
+            return View("MultisigConfirm", vm);
+        }
+
+        await wallet.TrackAsync(strategy.AccountDerivation);
+        var paymentMethodId = PaymentTypes.CHAIN.GetPaymentMethodId(network.CryptoCode);
+        store.SetPaymentMethodConfig(paymentMethodHandlerDictionary[paymentMethodId], strategy);
+        var storeBlob = store.GetStoreBlob();
+        storeBlob.SetExcluded(paymentMethodId, false);
+        store.SetStoreBlob(storeBlob);
+        await storeRepository.UpdateStore(store);
+        eventAggregator.Publish(new WalletChangedEvent { WalletId = new WalletId(store.Id, network.CryptoCode) });
+
+        await multisigService.DeletePendingMultisigSetup(pending.StoreId, pending.RequestId);
+        multisigNotificationService.PublishWalletCreatedEvent(pending);
+        TempData[WellKnownTempData.SuccessMessage] = StringLocalizer["Wallet settings for {0} have been updated.", network.CryptoCode].Value;
+        return RedirectToAction(nameof(BTCPayServer.Controllers.UIStoreOnChainWalletsController.WalletSettings), "UIStoreOnChainWallets", new { area = WalletsPlugin.Area, storeId = vm.StoreId, cryptoCode = vm.CryptoCode });
+    }
+
+    private IActionResult FinalizeMultisigRequest(MultisigSetupData pending, BTCPayNetwork network)
+    {
+        var strategy = pending.GetDerivationSchemeSettings(network);
         var vm = new MultisigSetupViewModel
         {
             MultisigRequestId = pending.RequestId,

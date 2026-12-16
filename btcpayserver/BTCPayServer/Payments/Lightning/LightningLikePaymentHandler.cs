@@ -13,6 +13,7 @@ using BTCPayServer.Lightning;
 using BTCPayServer.Payments.Bitcoin;
 using BTCPayServer.Security;
 using BTCPayServer.Services;
+using BTCPayServer.Services.Invoices;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.Options;
 using NBitcoin;
@@ -30,6 +31,7 @@ namespace BTCPayServer.Payments.Lightning
     {
         public JsonSerializer Serializer { get; }
         public static readonly int LightningTimeout = 5000;
+        internal const int MaxDescriptionLength = 8192;
         readonly NBXplorerDashboard _Dashboard;
         private readonly LightningClientFactoryService _lightningClientFactory;
         private readonly BTCPayNetwork _Network;
@@ -78,13 +80,10 @@ namespace BTCPayServer.Payments.Lightning
         {
             var paymentPrompt = context.Prompt;
 
-            var preferOnion = Uri.TryCreate(context.InvoiceEntity.ServerUrl, UriKind.Absolute, out var u) && u.IsOnion();
-
             var storeBlob = context.StoreBlob;
             var store = context.Store;
 
             var config = ParsePaymentMethodConfig(context.PaymentMethodConfig);
-            var nodeInfo = GetNodeInfo(config, context.Logs, preferOnion);
 
             var invoice = context.InvoiceEntity;
             decimal due = paymentPrompt.Calculate().Due;
@@ -96,10 +95,7 @@ namespace BTCPayServer.Payments.Lightning
 
             LightningInvoice? lightningInvoice;
 
-            string description = storeBlob.LightningDescriptionTemplate;
-            description = description.Replace("{StoreName}", store.StoreName ?? "", StringComparison.OrdinalIgnoreCase)
-                .Replace("{ItemDescription}", invoice.Metadata.ItemDesc ?? "", StringComparison.OrdinalIgnoreCase)
-                .Replace("{OrderId}", invoice.Metadata.OrderId ?? "", StringComparison.OrdinalIgnoreCase);
+            var description = RenderDescription(storeBlob.LightningDescriptionTemplate, store.StoreName, invoice.Metadata);
             using (var cts = new CancellationTokenSource(LightningTimeout))
             {
                 try
@@ -137,14 +133,30 @@ namespace BTCPayServer.Payments.Lightning
             {
                 PaymentHash = lightningInvoice.GetPaymentHash(_Network.NBitcoinNetwork),
                 Preimage = string.IsNullOrEmpty(lightningInvoice.Preimage) ? null : uint256.Parse(lightningInvoice.Preimage),
-                InvoiceId = lightningInvoice.Id,
-                NodeInfo = (await nodeInfo).FirstOrDefault()?.ToString()
+                InvoiceId = lightningInvoice.Id
             };
             if (details.PaymentHash is {} h)
                 context.TrackedDestinations.Add(h.ToString());
             paymentPrompt.Details = JObject.FromObject(details, Serializer);
         }
 
+
+        internal static string RenderDescription(string template, string storeName, InvoiceMetadata? metadata)
+        {
+            // Use an empty description rather than expanding a pathological template or sending a partial description.
+            return new TextTemplate(template)
+            {
+                MaxTemplateLength = MaxDescriptionLength,
+                MaxOutputLength = MaxDescriptionLength,
+                NotFoundReplacement = path => $"{{{path}}}",
+                ParsingErrorReplacement = path => $"{{{path}}}"
+            }.Render(new JObject
+            {
+                ["StoreName"] = storeName,
+                ["ItemDescription"] = metadata?.ItemDesc,
+                ["OrderId"] = metadata?.OrderId
+            });
+        }
 
         public async Task<NodeInfo[]> GetNodeInfo(LightningPaymentMethodConfig supportedPaymentMethod, PrefixedInvoiceLogs? invoiceLogs,
             bool? preferOnion = null, bool throws = false)
@@ -214,14 +226,17 @@ namespace BTCPayServer.Payments.Lightning
             return supportedPaymentMethod.CreateLightningClient(_Network, Options.Value, _lightningClientFactory);
         }
 
-        public async Task TestConnection(NodeInfo nodeInfo, CancellationToken cancellation)
+        public Task TestConnection(NodeInfo nodeInfo, CancellationToken cancellation)
+            => TestConnection(nodeInfo, true, cancellation);
+
+        public async Task TestConnection(NodeInfo nodeInfo, bool allowUnsafe, CancellationToken cancellation)
         {
             try
             {
                 if (!Utils.TryParseEndpoint(nodeInfo.Host, nodeInfo.Port, out var endpoint))
                     throw new PaymentMethodUnavailableException($"Could not parse the endpoint {nodeInfo.Host}");
 
-                using var tcp = await _socketFactory.ConnectAsync(endpoint, cancellation);
+                using var tcp = await _socketFactory.ConnectAsync(endpoint, allowUnsafe, cancellation);
             }
             catch (Exception ex)
             {
@@ -265,7 +280,7 @@ namespace BTCPayServer.Payments.Lightning
                 validationContext.Config = new JObject() { ["connectionString"] = validationContext.Config.Value<string>()! };
 #pragma warning disable CS0618 // Type or member is obsolete
             var config = ParsePaymentMethodConfig(validationContext.Config);
-            if (config.ConnectionString == LightningPaymentMethodConfig.InternalNode)
+            if (config.ConnectionString == LightningPaymentMethodConfig.InternalNode || config.IsInternalNode)
                 config.SetInternalNode();
             LightningPaymentMethodConfig? oldConfig = null;
             if (validationContext.PreviousConfig is not null)
@@ -273,10 +288,32 @@ namespace BTCPayServer.Payments.Lightning
             var connectionStringChanged = oldConfig?.ConnectionString != config.ConnectionString;
             if (connectionStringChanged && !string.IsNullOrEmpty(config.ConnectionString))
             {
+                if (!BTCPayServer.Extensions.HasLightningConnectionType(config.ConnectionString))
+                {
+                    validationContext.ModelState.AddModelError(nameof(config.ConnectionString),
+                        "The connection string must include the 'type=' parameter.");
+                    return;
+                }
+
                 // Let's check the connection string can be parsed and is safe to use for non-admin.
                 try
                 {
-                    var client = _lightningClientFactory.Create(config.ConnectionString, _Network);
+                    var safe = BTCPayServer.Extensions.IsSafeLightningConnectionString(config.ConnectionString);
+                    if (!safe)
+                    {
+                        var canManage = (await validationContext.AuthorizationService.AuthorizeAsync(validationContext.User, null,
+                            new PolicyRequirement(Policies.CanModifyServerSettings))).Succeeded;
+                        if (!canManage)
+                        {
+                            validationContext.ModelState.AddModelError(nameof(config.ConnectionString),
+                                $"You do not have 'btcpay.server.canmodifyserversettings' rights, so the connection string should not contain parameters ending in 'filepath' or 'directorypath', use 'certthumbprint', point to a local endpoint, or use a DNS name for a non-HTTP endpoint.");
+                            return;
+                        }
+                    }
+                    config.AllowUnsafeConnection = !safe;
+
+                    var client = _lightningClientFactory.Create(config.ConnectionString, _Network,
+                        config.IsUnsafeConnectionAllowed());
                     if (client is IExtendedLightningClient vlc)
                     {
                         var result = await vlc.Validate();
@@ -287,17 +324,6 @@ namespace BTCPayServer.Payments.Lightning
                         }
                     }
 
-                    if (!client.IsSafe(config.ConnectionString))
-                    {
-                        var canManage = (await validationContext.AuthorizationService.AuthorizeAsync(validationContext.User, null,
-                            new PolicyRequirement(Policies.CanModifyServerSettings))).Succeeded;
-                        if (!canManage)
-                        {
-                            validationContext.ModelState.AddModelError(nameof(config.ConnectionString),
-                                $"You do not have 'btcpay.server.canmodifyserversettings' rights, so the connection string should not contain 'cookiefilepath', 'macaroondirectorypath', 'macaroonfilepath', and should not point to a local ip or to a dns name ending with '.internal', '.local', '.lan' or '.'.");
-                            return;
-                        }
-                    }
                 }
                 catch (FormatException ex)
                 {
@@ -309,6 +335,10 @@ namespace BTCPayServer.Payments.Lightning
                     validationContext.ModelState.AddModelError(nameof(config.ConnectionString), "Invalid connection string");
                     return;
                 }
+            }
+            else if (!connectionStringChanged && !config.IsInternalNode)
+            {
+                config.AllowUnsafeConnection = oldConfig?.AllowUnsafeConnection;
             }
 
             if (oldConfig?.IsInternalNode != config.IsInternalNode && config.IsInternalNode)

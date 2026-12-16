@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
@@ -13,12 +14,16 @@ using BTCPayServer.HostedServices;
 using BTCPayServer.Lightning;
 using BTCPayServer.NTag424;
 using BTCPayServer.Payments;
+using BTCPayServer.Plugins.Wallets.Views.ViewModels;
 using BTCPayServer.Views.Stores;
 using Dapper;
 using LNURL;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Playwright;
 using NBitcoin;
 using NBitcoin.DataEncoders;
+using Newtonsoft.Json;
 using Xunit;
 using static Microsoft.Playwright.Assertions;
 using PayoutData = BTCPayServer.Data.PayoutData;
@@ -28,6 +33,113 @@ namespace BTCPayServer.Tests;
 [Collection(nameof(NonParallelizableCollectionDefinition))]
 public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
 {
+    [Fact]
+    [Trait("Playwright", "Playwright-2")]
+    public async Task CanCompletePullPaymentsAfterRBF()
+    {
+        await using var s = CreatePlaywrightTester();
+        s.Server.PayTester.DisableSSRFProtection = true;
+        await s.StartAsync();
+        await s.RegisterNewUser(true);
+        await s.CreateNewStore();
+        await s.GenerateWallet("BTC", "", true);
+        var account = s.AsTestAccount();
+        await account.SetupWebhook();
+        var client = await account.CreateClient();
+        await s.Server.ExplorerNode.GenerateAsync(1);
+        await s.FundStoreWallet(denomination: 50.0m);
+
+        var pullPayment = await client.CreatePullPayment(s.StoreId, new()
+        {
+            Name = "RBF payouts",
+            Amount = 100m,
+            Currency = "USD",
+            PayoutMethods = ["BTC"]
+        });
+        foreach (var amount in new[] { 15m, 20m })
+        {
+            await client.CreatePayout(pullPayment.Id, new CreatePayoutRequest
+            {
+                Amount = amount,
+                Destination = (await s.Server.ExplorerNode.GetNewAddressAsync()).ToString(),
+                PayoutMethodId = "BTC"
+            });
+        }
+
+        uint256 originalTxId = null;
+        uint256 replacementTxId = null;
+        await s.Page.Context.Tracing.StartAsync(new() { Screenshots = true, Snapshots = true, Sources = true });
+        s.Page.PageError += (_, error) => TestLogs.LogInformation($"Browser error: {error}");
+        try
+        {
+            await s.GoToStore(s.StoreId, StoreNavPages.PullPayments);
+            await s.Page.Locator(".pp-payout").ClickAsync();
+            await Expect(s.Page.Locator(".payout")).ToHaveCountAsync(2);
+            await s.Page.CheckAsync(".mass-action-select-all");
+            await s.Page.ClickAsync($"#{PayoutState.AwaitingApproval}-approve-pay");
+            await s.Page.GetByRole(AriaRole.Button, new() { Name = "Sign transaction", Exact = true }).ClickAsync();
+            await s.Page.Locator(".wallet-psbt__broadcast").ClickAsync();
+            await s.FindAlertMessage(partialText: "Transaction broadcasted successfully");
+
+            originalTxId = Assert.Single(await client.ShowOnChainWalletTransactions(s.StoreId, "BTC"),
+                transaction => transaction.Confirmations == 0).TransactionHash;
+            TestLogs.LogInformation($"Original transaction: {originalTxId}");
+            var wallet = await s.GoToWalletTransactions();
+            await wallet.BumpFee(originalTxId);
+            await Expect(s.Page.Locator(".wallet-bump-fee__method option:checked")).ToHaveTextAsync("RBF");
+            TestLogs.LogInformation($"Suggested replacement fee rate: {await s.Page.GetByLabel("New effective fee rate").InputValueAsync()}");
+            await s.ClickPagePrimary();
+
+            var psbt = PSBT.Parse(await s.Page.Locator(".signing-context__psbt").InputValueAsync(), Network.RegTest);
+            var replacement = psbt.Finalize().ExtractTransaction();
+            replacementTxId = replacement.GetHash();
+            TestLogs.LogInformation($"Replacement transaction: {replacementTxId}\n{replacement.ToHex()}");
+            TestLogs.LogInformation($"Mempool acceptance: {JsonConvert.SerializeObject(await s.Server.ExplorerNode.TestMempoolAcceptAsync(replacement))}");
+            await s.Page.Locator(".wallet-psbt__broadcast").ClickAsync();
+            await s.FindAlertMessage(partialText: "Transaction broadcasted successfully");
+
+            var mempool = await s.Server.ExplorerNode.GetRawMempoolAsync();
+            Assert.Contains(replacementTxId, mempool);
+            Assert.DoesNotContain(originalTxId, mempool);
+            await s.Server.ExplorerNode.GenerateAsync(1);
+            var payouts = await client.GetPayouts(pullPayment.Id);
+            Assert.Equal(2, payouts.Length);
+            foreach (var payout in payouts)
+            {
+                await account.AssertHasWebhookEvent(WebhookEventType.PayoutUpdated, (WebhookPayoutEvent e) =>
+                {
+                    Assert.Equal(payout.Id, e.PayoutId);
+                    Assert.Equal(PayoutState.Completed, e.PayoutState);
+                });
+                var completed = await client.GetPullPaymentPayout(pullPayment.Id, payout.Id);
+                Assert.Equal(PayoutState.Completed, completed.State);
+                Assert.Equal(replacementTxId, completed.PaymentProof.ToObject<PayoutTransactionOnChainBlob>().TransactionId);
+            }
+        }
+        catch
+        {
+            // Diagnostics must not replace the original failure (or retry the broadcast).
+            try
+            {
+                TestLogs.LogInformation($"Failure URL: {s.Page.Url}\nOriginal: {originalTxId}\nReplacement: {replacementTxId}");
+                TestLogs.LogInformation(await s.Page.Locator("body").InnerTextAsync());
+                var directory = Path.Combine(Environment.GetEnvironmentVariable("TESTS_ARTIFACTS_DIR") ?? "Screenshots", s.Server.Scope);
+                Directory.CreateDirectory(directory);
+                await File.WriteAllTextAsync(Path.Combine(directory, "rbf-failure.html"), await s.Page.ContentAsync());
+                await s.TakeScreenshot("rbf-failure.png");
+                await s.Page.Context.Tracing.StopAsync(new() { Path = Path.Combine(directory, "rbf-trace.zip") });
+                TestLogs.LogInformation($"Mempool: {string.Join(", ", await s.Server.ExplorerNode.GetRawMempoolAsync())}");
+                TestLogs.LogInformation($"Payouts: {JsonConvert.SerializeObject(await client.GetPayouts(pullPayment.Id))}");
+            }
+            catch (Exception diagnosticsError)
+            {
+                TestLogs.LogInformation($"Unable to capture RBF diagnostics: {diagnosticsError}");
+            }
+            throw;
+        }
+        await s.Page.Context.Tracing.StopAsync();
+    }
+
     [Fact]
     [Trait("Playwright", "Playwright-2")]
     [Trait("Lightning", "Lightning")]
@@ -42,6 +154,7 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
             }, e => e.Type == PayoutEvent.PayoutEventType.Created)).Payout;
         }
         s.Server.DeleteStore = false;
+        s.Server.PayTester.DisableSSRFProtection = true;
         s.Server.ActivateLightning(LightningTestImplementation.LND);
         await s.StartAsync();
         await s.Server.EnsureChannelsSetup();
@@ -405,12 +518,16 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
 
             var reg = await db.GetBoltcardRegistration(issuerKey, uid);
             Assert.Equal((ppid, 1, 0), (reg!.PullPaymentId, reg.Counter, reg.Version));
-            await db.SetBoltcardResetState(issuerKey, uid);
+            var resetTap = new BoltcardPICCData(uid, 2);
+            var mac = Encoders.Hex.EncodeData(keys.AuthenticationKey.GetSunMac(resetTap));
+            Assert.NotNull(await db.TryResetBoltcard(issuerKey, reg, resetTap, mac));
             reg = await db.GetBoltcardRegistration(issuerKey, uid);
-            Assert.Equal((null, 0, 0), (reg!.PullPaymentId, reg.Counter, reg.Version));
+            Assert.Equal((ppid, 1, 0, true), (reg!.PullPaymentId, reg.Counter, reg.Version, reg.CanReprogram));
+            await Assert.ThrowsAsync<LNUrlException>(() => LNURL.LNURL.FetchInformation(boltcardUrl, s.Server.PayTester.HttpClient));
             await db.LinkBoltcardToPullPayment(ppid, issuerKey, uid);
+            Assert.Null(await db.TryResetBoltcard(issuerKey, reg, resetTap, mac));
             reg = await db.GetBoltcardRegistration(issuerKey, uid);
-            Assert.Equal((ppid, 0, 1), (reg!.PullPaymentId, reg.Counter, reg.Version));
+            Assert.Equal((ppid, 0, 1, false), (reg!.PullPaymentId, reg.Counter, reg.Version, reg.CanReprogram));
 
             await db.LinkBoltcardToPullPayment(ppid, issuerKey, uid);
             reg = await db.GetBoltcardRegistration(issuerKey, uid);
@@ -515,6 +632,46 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
 
     [Fact]
     [Trait("Integration", "Integration")]
+    public async Task PayingPayoutsIsScopedToStore()
+    {
+        using var tester = CreateServerTester();
+        await tester.StartAsync();
+
+        var victim = tester.NewAccount();
+        await victim.GrantAccessAsync();
+        var victimStoreId = (await victim.RegisterDerivationSchemeAsync("BTC", importKeysToNBX: true)).StoreId;
+        var victimClient = await victim.CreateClient();
+        var victimPayout = await victimClient.CreatePayout(victimStoreId, new CreatePayoutThroughStoreRequest
+        {
+            Approved = true,
+            PayoutMethodId = "BTC",
+            Amount = 0.0001m,
+            Destination = (await tester.ExplorerNode.GetNewAddressAsync()).ToString()
+        });
+        Assert.Equal(PayoutState.AwaitingPayment, victimPayout.State);
+
+        var attacker = tester.NewAccount();
+        await attacker.GrantAccessAsync();
+        await attacker.RegisterDerivationSchemeAsync("BTC", importKeysToNBX: true);
+        var controller = attacker.GetController<UIStorePullPaymentsController>();
+
+        var result = await controller.PayoutsPost(new PayoutsModel
+        {
+            Command = $"{PayoutState.AwaitingPayment}-pay",
+            PayoutMethodId = "BTC-CHAIN",
+            Payouts =
+            [
+                new() { PayoutId = victimPayout.Id, Selected = true }
+            ]
+        }, CancellationToken.None);
+
+        var redirect = Assert.IsType<RedirectToActionResult>(result);
+        Assert.Equal(nameof(UIStorePullPaymentsController.Payouts), redirect.ActionName);
+        Assert.Equal(attacker.StoreId, redirect.RouteValues["storeId"]);
+    }
+
+    [Fact]
+    [Trait("Integration", "Integration")]
     public async Task CanTopUpPullPayment()
     {
         using var tester = CreateServerTester();
@@ -530,6 +687,13 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
             PayoutMethods = ["BTC-CHAIN"]
         });
         var controller = user.GetController<UIInvoiceController>();
+        var orphanedInvoice = await controller.CreateInvoiceCoreRaw(new()
+        {
+            Amount = 0.5m,
+            Currency = "BTC",
+        }, controller.HttpContext.GetStoreData(), controller.Url.Link(null, null)!, [PullPaymentHostedService.GetInternalTag("missing")]);
+        await client.MarkInvoiceStatus(orphanedInvoice.Id, new() { Status = InvoiceStatus.Settled });
+
         var invoice = await controller.CreateInvoiceCoreRaw(new()
         {
             Amount = 0.5m,
@@ -549,86 +713,6 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
 
     [Fact]
     [Trait("Integration", "Integration")]
-    public async Task CanMigratePayoutsAndPullPayments()
-    {
-        var tester = CreateDBTester();
-        await tester.MigrateUntil("20240827034505_migratepayouts");
-
-        await using var ctx = tester.CreateContext();
-        var conn = ctx.Database.GetDbConnection();
-        await conn.ExecuteAsync("INSERT INTO \"Stores\"(\"Id\", \"SpeedPolicy\") VALUES (@store, 0)", new { store = "store1" });
-        var param = new
-        {
-            Id = "pp1",
-            StoreId = "store1",
-            Blob =
-                "{\"Name\": \"CoinLottery\", \"View\": {\"Email\": null, \"Title\": \"\", \"Description\": \"\", \"EmbeddedCSS\": null, \"CustomCSSLink\": null}, \"Limit\": \"10.00\", \"Period\": null, \"Currency\": \"GBP\", \"Description\": \"\", \"Divisibility\": 0, \"MinimumClaim\": \"0\", \"AutoApproveClaims\": false, \"SupportedPaymentMethods\": [\"BTC\", \"BTC_LightningLike\"]}"
-        };
-        await conn.ExecuteAsync(
-            "INSERT INTO \"PullPayments\"(\"Id\", \"StoreId\", \"Blob\", \"StartDate\", \"Archived\") VALUES (@Id, @StoreId, @Blob::JSONB, NOW(), 'f')", param);
-        var parameters = new[]
-        {
-            new
-            {
-                Id = "p1",
-                StoreId = "store1",
-                PullPaymentDataId = "pp1",
-                PaymentMethodId = "BTC",
-                Blob = "{\"Amount\": \"10.0\", \"Revision\": 0, \"Destination\": \"address\", \"CryptoAmount\": \"0.00012225\", \"MinimumConfirmation\": 1}"
-            },
-            new
-            {
-                Id = "p2",
-                StoreId = "store1",
-                PullPaymentDataId = "pp1",
-                PaymentMethodId = "BTC_LightningLike",
-                Blob = "{\"Amount\": \"10.0\", \"Revision\": 0, \"Destination\": \"address\", \"CryptoAmount\": null, \"MinimumConfirmation\": 1}"
-            },
-            new
-            {
-                Id = "p3",
-                StoreId = "store1",
-                PullPaymentDataId = null as string,
-                PaymentMethodId = "BTC_LightningLike",
-                Blob = "{\"Amount\": \"10.0\", \"Revision\": 0, \"Destination\": \"address\", \"CryptoAmount\": null, \"MinimumConfirmation\": 1}"
-            },
-            new
-            {
-                Id = "p4",
-                StoreId = "store1",
-                PullPaymentDataId = null as string,
-                PaymentMethodId = "BTC_LightningLike",
-                Blob = "{\"Amount\": \"-10.0\", \"Revision\": 0, \"Destination\": \"address\", \"CryptoAmount\": null, \"MinimumConfirmation\": 1}"
-            }
-        };
-        await conn.ExecuteAsync(
-            "INSERT INTO \"Payouts\"(\"Id\", \"StoreDataId\", \"PullPaymentDataId\", \"PaymentMethodId\", \"Blob\", \"State\", \"Date\") VALUES (@Id, @StoreId, @PullPaymentDataId, @PaymentMethodId, @Blob::JSONB, 'state', NOW())",
-            parameters);
-        await tester.CompleteMigrations();
-
-        var migrated = await conn.ExecuteScalarAsync<bool>(
-            "SELECT 't'::BOOLEAN FROM \"PullPayments\" WHERE \"Id\"='pp1' AND \"Limit\"=10.0 AND \"Currency\"='GBP' AND \"Blob\"->>'SupportedPayoutMethods'='[\"BTC-CHAIN\", \"BTC-LN\"]'");
-        Assert.True(migrated);
-
-        migrated = await conn.ExecuteScalarAsync<bool>(
-            "SELECT 't'::BOOLEAN FROM \"Payouts\" WHERE \"Id\"='p1' AND \"Amount\"= 0.00012225 AND \"OriginalAmount\"=10.0 AND \"OriginalCurrency\"='GBP' AND \"PayoutMethodId\"='BTC-CHAIN'");
-        Assert.True(migrated);
-
-        migrated = await conn.ExecuteScalarAsync<bool>(
-            "SELECT 't'::BOOLEAN FROM \"Payouts\" WHERE \"Id\"='p2' AND \"Amount\" IS NULL AND \"OriginalAmount\"=10.0 AND \"OriginalCurrency\"='GBP' AND \"PayoutMethodId\"='BTC-LN'");
-        Assert.True(migrated);
-
-        migrated = await conn.ExecuteScalarAsync<bool>(
-            "SELECT 't'::BOOLEAN FROM \"Payouts\" WHERE \"Id\"='p3' AND \"Amount\" IS NULL AND \"OriginalAmount\"=10.0 AND \"OriginalCurrency\"='BTC'");
-        Assert.True(migrated);
-
-        migrated = await conn.ExecuteScalarAsync<bool>(
-            "SELECT 't'::BOOLEAN FROM \"Payouts\" WHERE \"Id\"='p4' AND \"Amount\" IS NULL AND \"OriginalAmount\"=-10.0 AND \"OriginalCurrency\"='BTC' AND \"PayoutMethodId\"='TOPUP'");
-        Assert.True(migrated);
-    }
-
-    [Fact]
-    [Trait("Integration", "Integration")]
     public async Task CanUsePullPaymentViaAPI()
     {
         using var tester = CreateServerTester();
@@ -640,6 +724,14 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
         acc.RegisterLightningNode("BTC", LightningTestImplementation.CoreLightning, false);
         var storeId = (await acc.RegisterDerivationSchemeAsync("BTC", importKeysToNBX: true)).StoreId;
         var client = await acc.CreateClient();
+        var storeWithoutWallet = await client.CreateStore(new CreateStoreRequest { Name = "No wallet" });
+        await AssertEx.AssertValidationError(new[] { "PayoutMethods" }, async () =>
+            await client.CreatePullPayment(storeWithoutWallet.Id, new CreatePullPaymentRequest
+            {
+                Amount = 12.3m,
+                Currency = "BTC"
+            }));
+
         var result = await client.CreatePullPayment(storeId, new CreatePullPaymentRequest()
         {
             Name = "Test",
@@ -748,7 +840,7 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
         }));
 
         TestLogs.LogInformation("Can archive payout");
-        await client.CancelPayout(storeId, payout.Id);
+        await client.CancelPayout(payout.Id);
         payouts = await unauthenticated.GetPayouts(pps[0].Id);
         Assert.Empty(payouts);
 
@@ -824,22 +916,22 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
             Destination = destination,
             PayoutMethodId = "BTC"
         });
-        await AssertEx.AssertApiError("old-revision", async () => await client.ApprovePayout(storeId, payout.Id, new ApprovePayoutRequest()
+        await AssertEx.AssertApiError("old-revision", async () => await client.ApprovePayout(payout.Id, new ApprovePayoutRequest()
         {
             Revision = -1
         }));
-        await AssertEx.AssertApiError("rate-unavailable", async () => await client.ApprovePayout(storeId, payout.Id, new ApprovePayoutRequest()
+        await AssertEx.AssertApiError("rate-unavailable", async () => await client.ApprovePayout(payout.Id, new ApprovePayoutRequest()
         {
             RateRule = "DONOTEXIST(BTC_USD)"
         }));
-        payout = await client.ApprovePayout(storeId, payout.Id, new ApprovePayoutRequest()
+        payout = await client.ApprovePayout(payout.Id, new ApprovePayoutRequest()
         {
             Revision = payout.Revision
         });
         Assert.Equal(PayoutState.AwaitingPayment, payout.State);
         Assert.NotNull(payout.PayoutAmount);
         Assert.Equal(1.0m, payout.PayoutAmount); // 1 BTC == 5000 USD in tests
-        await AssertEx.AssertApiError("invalid-state", async () => await client.ApprovePayout(storeId, payout.Id, new ApprovePayoutRequest()
+        await AssertEx.AssertApiError("invalid-state", async () => await client.ApprovePayout(payout.Id, new ApprovePayoutRequest()
         {
             Revision = payout.Revision
         }));
@@ -858,15 +950,15 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
             Destination = destination,
             PayoutMethodId = "BTC"
         });
-        payout = await client.ApprovePayout(storeId, payout.Id, new ApprovePayoutRequest());
+        payout = await client.ApprovePayout(payout.Id, new ApprovePayoutRequest());
         // The payout should round the value of the payment down to the network of the payment method
         Assert.Equal(12.30322814m, payout.PayoutAmount);
         Assert.Equal(12.303228134m, payout.OriginalAmount);
 
-        await client.MarkPayoutPaid(storeId, payout.Id);
+        await client.MarkPayoutPaid(payout.Id);
         payout = (await client.GetPayouts(payout.PullPaymentId)).First(data => data.Id == payout.Id);
         Assert.Equal(PayoutState.Completed, payout.State);
-        await AssertEx.AssertApiError("invalid-state", async () => await client.MarkPayoutPaid(storeId, payout.Id));
+        await AssertEx.AssertApiError("invalid-state", async () => await client.MarkPayoutPaid(payout.Id));
 
         // Test LNURL values
         var test4 = await client.CreatePullPayment(storeId, new CreatePullPaymentRequest()
@@ -893,12 +985,11 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
         var card1Keys = new[] { card.K0, card.K1, card.K2, card.K3, card.K4 };
         Assert.All(card1Keys, Assert.NotNull);
 
-        var card2 = await client.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest()
+        await AssertEx.AssertValidationError(["UID"], () => client.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest()
         {
             UID = uid
-        });
-        Assert.Equal(0, card2.Version);
-        card2 = await client.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest()
+        }));
+        var card2 = await client.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest()
         {
             UID = uid,
             OnExisting = OnExistingBehavior.UpdateVersion
@@ -916,31 +1007,73 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
                 Assert.DoesNotContain(card1Keys[i], card2Keys);
         }
 
-        var card3 = await client.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest()
+        var other = await client.CreatePullPayment(storeId, new CreatePullPaymentRequest
         {
-            UID = uid,
-            OnExisting = OnExistingBehavior.KeepVersion
+            Name = "Other pull payment",
+            Amount = 1m,
+            Currency = "BTC",
+            PayoutMethods = ["BTC-LightningNetwork"]
         });
-        Assert.Equal(card2.Version, card3.Version);
-        var p = new byte[] { 0xc7 }.Concat(uid).Concat(new byte[8]).ToArray();
-        var card4 = await client.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest()
+        var p = new byte[] { 0xc7 }.Concat(uid).Concat(new byte[] { 1, 0, 0, 0, 0, 0, 0, 0 }).ToArray();
+        var url = card2.LNURLW + $"?p={Encoders.Hex.EncodeData(AESKey.Parse(card2.K1).Encrypt(p))}";
+        string Tap(RegisterBoltcardResponse programmed) =>
+            url + $"&c={Encoders.Hex.EncodeData(AESKey.Parse(programmed.K2).GetSunMac(uid, 1))}";
+        var setup = new RegisterBoltcardRequest { UID = uid, OnExisting = OnExistingBehavior.UpdateVersion };
+        var reset = new RegisterBoltcardRequest { LNURLW = Tap(card2), OnExisting = OnExistingBehavior.Reset };
+        await AssertEx.AssertValidationError(["UID"], () => unauthenticated.RegisterBoltcard(other.Id, reset));
+        await AssertEx.AssertValidationError(["LNURLW"], () => unauthenticated.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest
         {
-            OnExisting = OnExistingBehavior.KeepVersion,
-            LNURLW = card2.LNURLW + $"?p={Encoders.Hex.EncodeData(AESKey.Parse(card2.K1).Encrypt(p))}"
+            UID = uid, OnExisting = OnExistingBehavior.Reset
+        }));
+        await AssertEx.AssertValidationError(["LNURLW"], () => unauthenticated.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest
+        {
+            LNURLW = url, OnExisting = OnExistingBehavior.Reset
+        }));
+        await AssertEx.AssertValidationError(["LNURLW"], () => unauthenticated.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest
+        {
+            LNURLW = url + "&c=0000000000000000", OnExisting = OnExistingBehavior.Reset
+        }));
+        await AssertEx.AssertValidationError(["UID"], () => unauthenticated.RegisterBoltcard(other.Id, setup));
+        await AssertEx.AssertValidationError(["UID"], () => unauthenticated.RegisterBoltcard(other.Id, new RegisterBoltcardRequest
+        {
+            LNURLW = url, OnExisting = OnExistingBehavior.UpdateVersion
+        }));
+
+        // Retry an interrupted reset, including recovery when the card is one version behind.
+        var recovered = await unauthenticated.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest
+        {
+            LNURLW = Tap(card), OnExisting = OnExistingBehavior.Reset
         });
-        Assert.Equal(card2.Version, card4.Version);
-        Assert.Equal(card2.K4, card4.K4);
+        Assert.Equal(card.K0, recovered.K0);
+        Assert.Equal(card.Version, recovered.Version);
+        var retried = await unauthenticated.RegisterBoltcard(test4.Id, reset);
+        Assert.Equal(card2.K0, retried.K0);
+        Assert.Equal(card2.Version, retried.Version);
+        await LNURL.LNURL.FetchInformation(new Uri(reset.LNURLW.Replace("lnurlw://", "http://")), tester.PayTester.HttpClient);
+        var moved = await unauthenticated.RegisterBoltcard(other.Id, setup);
+        Assert.Equal(2, moved.Version);
+        await AssertEx.AssertValidationError(["UID"], () => unauthenticated.RegisterBoltcard(test4.Id, setup));
+        await AssertEx.AssertValidationError(["UID"], () => unauthenticated.RegisterBoltcard(test4.Id, reset));
+
+#pragma warning disable CS0618 // Legacy clients use KeepVersion for reset.
+        var legacy = new RegisterBoltcardRequest { UID = uid, OnExisting = OnExistingBehavior.KeepVersion };
+#pragma warning restore CS0618
+        await AssertEx.AssertValidationError(["LNURLW"], () => unauthenticated.RegisterBoltcard(other.Id, legacy));
+        legacy.UID = null;
+        legacy.LNURLW = Tap(moved);
+        Assert.Equal(moved.K0, (await unauthenticated.RegisterBoltcard(other.Id, legacy)).K0);
+        Assert.Equal(3, (await unauthenticated.RegisterBoltcard(test4.Id, setup)).Version);
         // Can't define both properties
         await AssertEx.AssertValidationError(["LNURLW"], () => client.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest()
         {
-            OnExisting = OnExistingBehavior.KeepVersion,
+            OnExisting = OnExistingBehavior.Reset,
             UID = uid,
             LNURLW = card2.LNURLW + $"?p={Encoders.Hex.EncodeData(AESKey.Parse(card2.K1).Encrypt(p))}"
         }));
         // p is malformed
         await AssertEx.AssertValidationError(["LNURLW"], () => client.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest()
         {
-            OnExisting = OnExistingBehavior.KeepVersion,
+            OnExisting = OnExistingBehavior.Reset,
             UID = uid,
             LNURLW = card2.LNURLW + $"?p=lol"
         }));
@@ -948,7 +1081,7 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
         p[0] = 0;
         await AssertEx.AssertValidationError(["LNURLW"], () => client.RegisterBoltcard(test4.Id, new RegisterBoltcardRequest()
         {
-            OnExisting = OnExistingBehavior.KeepVersion,
+            OnExisting = OnExistingBehavior.Reset,
             LNURLW = card2.LNURLW + $"?p={Encoders.Hex.EncodeData(AESKey.Parse(card2.K1).Encrypt(p))}"
         }));
         // Test with SATS denomination values
@@ -968,6 +1101,20 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
         //permission test around auto approved pps and payouts
         var nonApproved = await acc.CreateClient(Policies.CanCreateNonApprovedPullPayments);
         var approved = await acc.CreateClient(Policies.CanCreatePullPayments);
+        var payoutAddress = new Key().GetAddress(ScriptPubKeyType.TaprootBIP86, Network.RegTest).ToString();
+        await AssertEx.AssertValidationError(["Amount"], () =>
+            nonApproved.CreatePayout(acc.StoreId, new CreatePayoutThroughStoreRequest
+            {
+                Amount = -1,
+                PayoutMethodId = "BTC",
+                Destination = payoutAddress
+            }));
+        await AssertEx.AssertValidationError(["Destination"], () =>
+            nonApproved.CreatePayout(acc.StoreId, new CreatePayoutThroughStoreRequest
+            {
+                PayoutMethodId = "BTC",
+                Destination = $"bitcoin:{payoutAddress}?amount=-1"
+            }));
         await AssertEx.AssertPermissionError(Policies.CanCreatePullPayments, async () =>
         {
             await nonApproved.CreatePullPayment(acc.StoreId, new CreatePullPaymentRequest()
@@ -986,7 +1133,7 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
                 Amount = 100,
                 PayoutMethodId = "BTC",
                 Approved = true,
-                Destination = new Key().GetAddress(ScriptPubKeyType.TaprootBIP86, Network.RegTest).ToString()
+                Destination = payoutAddress
             });
         });
 
@@ -1004,7 +1151,7 @@ public class PullPaymentsTests(ITestOutputHelper helper) : UnitTestBase(helper)
             Amount = 100,
             PayoutMethodId = "BTC",
             Approved = true,
-            Destination = new Key().GetAddress(ScriptPubKeyType.TaprootBIP86, Network.RegTest).ToString()
+            Destination = payoutAddress
         });
     }
 

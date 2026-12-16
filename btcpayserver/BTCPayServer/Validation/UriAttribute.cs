@@ -7,11 +7,23 @@ namespace BTCPayServer.Validation
     //from https://stackoverflow.com/a/47196738/275504
     public class UriAttribute : ValidationAttribute
     {
+        private readonly string[] _allowedSchemes;
+
+        public UriAttribute(params string[] allowedSchemes)
+        {
+            _allowedSchemes = allowedSchemes.Length is 0
+                ? [Uri.UriSchemeHttp, Uri.UriSchemeHttps]
+                : allowedSchemes;
+        }
+
         protected override ValidationResult IsValid(object value, ValidationContext validationContext)
         {
             var str = value == null ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
-            Uri uri;
-            bool valid = string.IsNullOrWhiteSpace(str) || Uri.TryCreate(str, UriKind.Absolute, out uri);
+            bool valid = string.IsNullOrEmpty(str) ||
+                         str.Length <= LengthLimits.MaxUrlLength &&
+                         Uri.TryCreate(str, UriKind.Absolute, out var uri) &&
+                          Array.Exists(_allowedSchemes,
+                              scheme => scheme.Equals(uri.Scheme, StringComparison.OrdinalIgnoreCase));
 
             if (!valid)
             {

@@ -19,6 +19,7 @@ public class GlobalSearchTests(ITestOutputHelper helper) : UnitTestBase(helper)
     public async Task TestGlobalSearch()
     {
         await using var s = CreatePlaywrightTester();
+        await s.Server.InstallHostCommands();
         await s.StartAsync();
         await s.RegisterNewUser(isAdmin: true);
         await s.CreateNewStore();
@@ -82,12 +83,16 @@ public class GlobalSearchTests(ITestOutputHelper helper) : UnitTestBase(helper)
         // Access UISearchController.Global route, and check that all the routes are accessible
         var response = await s.Page.Context.APIRequest.GetAsync(s.Link($"/search/global?storeId={s.StoreId}"));
         Assert.True(response.Ok, $"Global search endpoint returned {response.Status}: {await response.TextAsync()}");
-        var items = JsonConvert.DeserializeObject<List<ResultItemViewModel>>(await response.TextAsync());
+        var responseText = await response.TextAsync();
+        Assert.Contains("\"aliases\":", responseText);
+        Assert.DoesNotContain("\"keywords\":", responseText);
+        var items = JsonConvert.DeserializeObject<List<ResultItemViewModel>>(responseText);
         Assert.NotNull(items);
         Assert.NotEmpty(items);
 
         foreach (var item in items.Where(item => !string.IsNullOrEmpty(item.Url)))
         {
+            TestLogs.LogInformation($"Navigating to {item.Url}");
             await s.GoToUrl(item.Url);
             await s.Page.AssertNoError();
         }

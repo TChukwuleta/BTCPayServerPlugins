@@ -15,8 +15,6 @@ using BTCPayServer.Plugins.Wallets.Views.ViewModels;
 using BTCPayServer.Rating;
 using BTCPayServer.Services.Fees;
 using BTCPayServer.Services.Rates;
-using BTCPayServer.Storage.Models;
-using BTCPayServer.Storage.Services.Providers.AzureBlobStorage.Configuration;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
@@ -37,41 +35,6 @@ namespace BTCPayServer.Tests
 
         }
 
-        [FactWithSecret("AzureBlobStorageConnectionString")]
-        public async Task CanUseAzureBlobStorage()
-        {
-            using var tester = CreateServerTester();
-            await tester.StartAsync();
-            var user = tester.NewAccount();
-            user.GrantAccess();
-            var controller = tester.PayTester.GetController<UIServerController>(user.UserId, user.StoreId);
-            var azureBlobStorageConfiguration = Assert.IsType<AzureBlobStorageConfiguration>(Assert
-                .IsType<ViewResult>(await controller.StorageProvider(StorageProvider.AzureBlobStorage.ToString()))
-                .Model);
-
-            azureBlobStorageConfiguration.ConnectionString = FactWithSecretAttribute.GetFromSecrets("AzureBlobStorageConnectionString");
-            azureBlobStorageConfiguration.ContainerName = "testscontainer";
-            Assert.IsType<ViewResult>(
-                await controller.EditAzureBlobStorageStorageProvider(azureBlobStorageConfiguration));
-
-            var shouldBeRedirectingToAzureStorageConfigPage =
-                Assert.IsType<RedirectToActionResult>(await controller.Storage());
-            Assert.Equal(nameof(StorageProvider), shouldBeRedirectingToAzureStorageConfigPage.ActionName);
-            Assert.Equal(StorageProvider.AzureBlobStorage,
-                shouldBeRedirectingToAzureStorageConfigPage.RouteValues["provider"]);
-
-            //seems like azure config worked, let's see if the conn string was actually saved
-
-            Assert.Equal(azureBlobStorageConfiguration.ConnectionString, Assert
-                .IsType<AzureBlobStorageConfiguration>(Assert
-                    .IsType<ViewResult>(
-                        await controller.StorageProvider(StorageProvider.AzureBlobStorage.ToString()))
-                    .Model).ConnectionString);
-
-            var fileId = await UnitTest1.CanUploadFile(controller);
-            await UnitTest1.CanRemoveFile(controller, fileId);
-        }
-
         [Fact(Skip = "Fail on CI")]
         public async Task CanQueryMempoolFeeProvider()
         {
@@ -86,13 +49,8 @@ namespace BTCPayServer.Tests
                     "test" + isTestnet,
                     prov.GetService<IHttpClientFactory>(),
                     isTestnet);
-                mempoolSpaceFeeProvider.CachedOnly = true;
-                await Assert.ThrowsAsync<InvalidOperationException>(() => mempoolSpaceFeeProvider.GetFeeRateAsync());
-                mempoolSpaceFeeProvider.CachedOnly = false;
                 var rates = await mempoolSpaceFeeProvider.GetFeeRatesAsync();
-                mempoolSpaceFeeProvider.CachedOnly = true;
                 await mempoolSpaceFeeProvider.GetFeeRateAsync();
-                mempoolSpaceFeeProvider.CachedOnly = false;
                 Assert.NotEmpty(rates);
 
 
@@ -192,7 +150,13 @@ namespace BTCPayServer.Tests
                         e => e.CurrencyPair == new CurrencyPair("BTC", "NGN") &&
                              e.BidAsk.Bid > 1.0m); // 1 BTC will always be more than 1 NGN
                 }
-                else if (name == "cryptomarket")
+                else if (name == "bitpay")
+                {
+                    Assert.Contains(exchangeRates.ByExchange[name],
+                        e => e.CurrencyPair == new CurrencyPair("BTC", "CLF") &&
+                             e.BidAsk.Bid > 1.0m); // 1 BTC will always be more than 1 UF
+                }
+                else if (name == "notbank")
                 {
                     Assert.Contains(exchangeRates.ByExchange[name],
                         e => e.CurrencyPair == new CurrencyPair("BTC", "CLP") &&
@@ -206,6 +170,12 @@ namespace BTCPayServer.Tests
                     Assert.Contains(exchangeRates.ByExchange[name],
                         e => e.CurrencyPair == new CurrencyPair("BTC", "XPT") &&
                              e.BidAsk.Bid > 1.0m); // 1 BTC will always be more than 1 LBP (I hope)
+                }
+                else if (name == "luno")
+                {
+                    Assert.Contains(exchangeRates.ByExchange[name],
+                        e => e.CurrencyPair == new CurrencyPair("BTC", "ZAR") &&
+                             e.BidAsk.Bid > 1.0m);
                 }
                 else if (name == "bitmynt")
                 {
@@ -256,12 +226,35 @@ namespace BTCPayServer.Tests
             // Kraken emit one request only after first GetRates
             await factory.Providers["kraken"].GetRatesAsync(default);
 
-            var p = new KrakenExchangeRateProvider();
+            var p = new KrakenExchangeRateProvider(TestUtils.CreateHttpFactory());
             var rates = await p.GetRatesAsync(default);
             Assert.Contains(rates, e => e.CurrencyPair == new CurrencyPair("XMR", "BTC") && e.BidAsk.Bid < 1.0m);
+            // Kraken lists Nano under its old asset code NANO; the Nano plugin and other exchanges use XNO
+            Assert.Contains(rates, e => e.CurrencyPair == new CurrencyPair("XNO", "USD") && e.BidAsk.Bid > 0.0m);
+            Assert.DoesNotContain(rates, e => e.CurrencyPair.Left == "NANO");
 
             // Check we didn't skip too many exchanges
             Assert.InRange(skipped, 0, 5);
+        }
+
+        // Only literal href attributes, not Vue bindings (:href / v-bind:href) or data attributes.
+        private static readonly Regex LiteralHttpLinkRegex = new Regex("\\shref=\"(http.*?)\"");
+
+        [Theory]
+        [InlineData("<a href=\"https://example.com\">Link</a>", "https://example.com")]
+        [InlineData("<a\nhref=\"http://example.com\">Link</a>", "http://example.com")]
+        [InlineData("<a :href=\"httpUrl(value)\">Link</a>", null)]
+        [InlineData("<a v-bind:href=\"httpUrl(value)\">Link</a>", null)]
+        [InlineData("<a data-href=\"https://example.com\">Link</a>", null)]
+        [InlineData("<a href=\"/relative\">Link</a>", null)]
+        [InlineData("<a :href=\"httpUrl(value)\" href=\"https://example.com\">Link</a>", "https://example.com")]
+        public void DeadLinkCheckerOnlyMatchesLiteralLinks(string html, string expectedUrl)
+        {
+            var matches = LiteralHttpLinkRegex.Matches(html).OfType<Match>();
+            if (expectedUrl is null)
+                Assert.Empty(matches);
+            else
+                Assert.Equal(expectedUrl, Assert.Single(matches).Groups[1].Value);
         }
 
         [Fact]
@@ -270,12 +263,11 @@ namespace BTCPayServer.Tests
             var views = Path.Combine(TestUtils.TryGetSolutionDirectoryInfo().FullName, "BTCPayServer", "Views");
             var viewFiles = Directory.EnumerateFiles(views, "*.cshtml", SearchOption.AllDirectories).ToArray();
             Assert.NotEmpty(viewFiles);
-            Regex regex = new Regex("href=\"(http.*?)\"");
             var httpClient = new HttpClient();
             List<Task> checkLinks = new List<Task>();
             foreach (var file in viewFiles)
             {
-                checkLinks.Add(CheckDeadLinks(regex, httpClient, file));
+                checkLinks.Add(CheckDeadLinks(LiteralHttpLinkRegex, httpClient, file));
             }
 
             await Task.WhenAll(checkLinks);
@@ -289,13 +281,14 @@ namespace BTCPayServer.Tests
             var urlBlacklist = new string[]
             {
                 "https://zaphq.io", // Returns forbidden over test. Opening on tab, it redirects to strike
-                "https://www.btse.com", // not allowing to be hit from circleci
-                "https://www.bitpay.com", // not allowing to be hit from circleci
+                "https://www.btse.com", // not allowing to be hit from CI
+                "https://www.bitpay.com", // not allowing to be hit from CI
                 "https://support.bitpay.com",
                 "https://www.coingecko.com", // unhappy service
                 "https://www.wasabiwallet.io", // Banning US, CI unhappy
                 "https://fullynoded.app", // Sometimes DNS doesn't work
-                "https://hrf.org" // Started returning Forbidden
+                "https://hrf.org", // Started returning Forbidden
+                "https://x.com" // Fail on CI
             };
 
             foreach (var match in regex.Matches(text).OfType<Match>())
@@ -479,6 +472,11 @@ retry:
             var expected = (await (await client.GetAsync($"https://cdn.jsdelivr.net/npm/bootstrap@{version}/dist/js/bootstrap.bundle.min.js")).Content.ReadAsStringAsync()).Trim();
             EqualJsContent(expected, actual);
 
+            actual = GetFileContent("BTCPayServer", "wwwroot", "vendor", "summernote", "summernote-bs5.js").Trim();
+            version = Regex.Match(actual, @"WYSIWYG editor v([0-9]+\.[0-9]+\.[0-9]+)").Groups[1].Value;
+            expected = (await (await client.GetAsync($"https://cdn.jsdelivr.net/npm/summernote@{version}/dist/summernote-bs5.js")).Content.ReadAsStringAsync()).Trim();
+            EqualJsContent(expected, actual);
+
             actual = GetFileContent("BTCPayServer", "wwwroot", "vendor", "clipboard.js", "clipboard.js");
             expected = (await (await client.GetAsync("https://cdnjs.cloudflare.com/ajax/libs/clipboard.js/2.0.8/clipboard.js")).Content.ReadAsStringAsync()).Trim();
             EqualJsContent(expected, actual);
@@ -486,18 +484,6 @@ retry:
             actual = GetFileContent("BTCPayServer", "wwwroot", "vendor", "vuejs", "vue.min.js").Trim();
             version = Regex.Match(actual, "Vue\\.js v([0-9]+.[0-9]+.[0-9]+)").Groups[1].Value;
             expected = (await (await client.GetAsync($"https://cdnjs.cloudflare.com/ajax/libs/vue/{version}/vue.min.js")).Content.ReadAsStringAsync()).Trim();
-            EqualJsContent(expected, actual);
-
-            actual = GetFileContent("BTCPayServer", "wwwroot", "vendor", "i18next", "i18next.min.js").Trim();
-            expected = (await (await client.GetAsync("https://cdnjs.cloudflare.com/ajax/libs/i18next/22.0.6/i18next.min.js")).Content.ReadAsStringAsync()).Trim();
-            EqualJsContent(expected, actual);
-
-            actual = GetFileContent("BTCPayServer", "wwwroot", "vendor", "i18next", "i18nextHttpBackend.min.js").Trim();
-            expected = (await (await client.GetAsync("https://cdnjs.cloudflare.com/ajax/libs/i18next-http-backend/2.0.1/i18nextHttpBackend.min.js")).Content.ReadAsStringAsync()).Trim();
-            EqualJsContent(expected, actual);
-
-            actual = GetFileContent("BTCPayServer", "wwwroot", "vendor", "i18next", "vue-i18next.js").Trim();
-            expected = (await (await client.GetAsync("https://unpkg.com/@panter/vue-i18next@0.15.2/dist/vue-i18next.js")).Content.ReadAsStringAsync()).Trim();
             EqualJsContent(expected, actual);
 
             actual = GetFileContent("BTCPayServer", "wwwroot", "vendor", "vue-qrcode", "vue-qrcode.min.js").Trim();
@@ -511,7 +497,7 @@ retry:
             EqualJsContent(expected, actual);
 
             // This test is flaky probably because of the CDN sending the wrong file's version in some regions.
-            // https://app.circleci.com/pipelines/github/btcpayserver/btcpayserver/13750/workflows/44aaf31d-0057-4fd8-a5bb-1a2c47fc530f/jobs/42963
+            // Observed in CI: the CDN can serve the wrong file version in some regions.
             // It works locally depending on where you live.
 
             //actual = GetFileContent("BTCPayServer", "wwwroot", "vendor", "dom-confetti", "dom-confetti.min.js").Trim();
@@ -550,6 +536,10 @@ retry:
 
             actual = GetFileContent("BTCPayServer", "wwwroot", "vendor", "bbqr", "bbqr.iife.js").Trim();
             expected = (await (await client.GetAsync($"https://cdn.jsdelivr.net/npm/bbqr@1.0.0/dist/bbqr.iife.js")).Content.ReadAsStringAsync()).Trim();
+            EqualJsContent(expected, actual);
+
+            actual = GetFileContent("BTCPayServer", "wwwroot", "vendor", "fuse.js", "fuse.min.js").Trim();
+            expected = (await (await client.GetAsync($"https://unpkg.com/fuse.js@6.6.2/dist/fuse.min.js")).Content.ReadAsStringAsync()).Trim();
             EqualJsContent(expected, actual);
         }
 
@@ -606,7 +596,7 @@ retry:
             Assert.Equal(str, str2);
         }
 
-        [Fact]
+        [Fact(Skip = "Bitflyer API returns HTML instead of exchange-rate JSON in CI.")]
         public async Task CanUseExchangeSpecificRate()
         {
             using var tester = CreateServerTester();

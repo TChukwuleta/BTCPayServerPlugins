@@ -9,26 +9,28 @@ namespace BTCPayServer.Forms;
 
 public class HtmlSelectFormProvider : FormComponentProviderBase
 {
-    public override void Register(Dictionary<string, IFormComponentProvider> typeToComponentProvider)
+    public override void Register(FormComponentRegistrationContext context)
     {
-        typeToComponentProvider.Add("select", this);
+        context.TypeToComponentProvider.Add("select", this);
     }
 
     public override string View => "Forms/SelectElement";
 
-    public override void Validate(Form form, Field field)
+    public override void Validate(FormComponentContext context, Field field)
     {
         if (field.Required)
         {
             ValidateField<RequiredAttribute>(field);
         }
 
-        if (field.ValidationErrors.Count != 0 || string.IsNullOrEmpty(field.Value))
+        if (field.ValidationErrors.Count != 0)
             return;
 
-        var selectField = field as SelectField ?? JObject.FromObject(field).ToObject<SelectField>();
+        var value = field.Value ?? string.Empty;
+        var selectField = SelectField.FromField(field);
         if (selectField?.Options != null &&
-            !selectField.Options.Any(o => string.Equals(o.Value, field.Value, System.StringComparison.Ordinal)))
+            (selectField.Options.Count != 0 || value.Length != 0) &&
+            !selectField.Options.Any(o => !o.Disabled && string.Equals(o.Value, value, System.StringComparison.Ordinal)))
         {
             field.ValidationErrors.Add($"{field.Label} contains an invalid option");
         }
@@ -38,4 +40,18 @@ public class HtmlSelectFormProvider : FormComponentProviderBase
 public class SelectField : Field
 {
     public List<SelectListItem> Options { get; set; }
+
+    public static SelectField FromField(Field field)
+    {
+        if (field is SelectField selectField)
+            return selectField;
+        selectField = JObject.FromObject(field).ToObject<SelectField>();
+        // asp-items rescans the options for each group reference. Deserialized groups never share a reference.
+        selectField?.Options?.ForEach(item =>
+        {
+            item.Disabled |= item.Group?.Disabled is true;
+            item.Group = null;
+        });
+        return selectField;
+    }
 }

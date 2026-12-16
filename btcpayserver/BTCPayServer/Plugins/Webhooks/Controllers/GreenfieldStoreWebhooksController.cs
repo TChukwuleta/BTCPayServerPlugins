@@ -6,6 +6,7 @@ using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Security.Greenfield;
 using BTCPayServer.Services.Stores;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Cors;
@@ -20,6 +21,10 @@ namespace BTCPayServer.Plugins.Webhooks.Controllers
     [EnableCors(CorsPolicies.All)]
     public class GreenfieldStoreWebhooksController : ControllerBase
     {
+        private const int MaxSpecificEvents = 100;
+        private const int MaxSpecificEventLength = 100;
+        private const int MaxSpecificEventCharacters = 10_000;
+
         public GreenfieldStoreWebhooksController(StoreRepository storeRepository, WebhookSender webhookSender)
         {
             StoreRepository = storeRepository;
@@ -29,7 +34,8 @@ namespace BTCPayServer.Plugins.Webhooks.Controllers
         public StoreRepository StoreRepository { get; }
         public WebhookSender WebhookSender { get; }
 
-        [HttpGet("~/api/v1/stores/{storeId}/webhooks/{webhookId?}")]
+        [HttpGet("~/api/v1/stores/{storeId}/webhooks")]
+        [LegacyRoute("GET", "~/api/v1/stores/{storeId}/webhooks/{webhookId}")]
         [HttpGet("~/api/v1/webhooks/{webhookId}")]
         public async Task<IActionResult> ListWebhooks(string storeId, string webhookId)
         {
@@ -67,9 +73,21 @@ namespace BTCPayServer.Plugins.Webhooks.Controllers
         {
             if (!Uri.TryCreate(create?.Url, UriKind.Absolute, out _))
                 ModelState.AddModelError(nameof(Url), "Invalid Url");
+            if (create?.Secret is { Length: > WebhookBlob.MaxSecretLength })
+                ModelState.AddModelError(nameof(create.Secret), $"The secret should be maximum {WebhookBlob.MaxSecretLength} characters.");
+            if (create?.AuthorizedEvents?.SpecificEvents is { } specificEvents)
+            {
+                if (specificEvents.Length > MaxSpecificEvents ||
+                    specificEvents.Any(e => e is null || e.Length > MaxSpecificEventLength) ||
+                    specificEvents.Sum(e => (long)(e?.Length ?? 0)) > MaxSpecificEventCharacters)
+                {
+                    ModelState.AddModelError(nameof(create.AuthorizedEvents),
+                        $"Invalid event filter. A webhook can select at most {MaxSpecificEvents} events.");
+                }
+            }
         }
 
-        [HttpPut("~/api/v1/stores/{storeId}/webhooks/{webhookId}")]
+        [LegacyRoute("PUT", "~/api/v1/stores/{storeId}/webhooks/{webhookId}")]
         [HttpPut("~/api/v1/webhooks/{webhookId}")]
         public async Task<IActionResult> UpdateWebhook(string storeId, string webhookId, Client.Models.UpdateStoreWebhookRequest update)
         {
@@ -82,7 +100,7 @@ namespace BTCPayServer.Plugins.Webhooks.Controllers
             await StoreRepository.UpdateWebhook(CurrentStoreId, webhookId, ToModel(update));
             return await ListWebhooks(CurrentStoreId, webhookId);
         }
-        [HttpDelete("~/api/v1/stores/{storeId}/webhooks/{webhookId}")]
+        [LegacyRoute("DELETE", "~/api/v1/stores/{storeId}/webhooks/{webhookId}")]
         [HttpDelete("~/api/v1/webhooks/{webhookId}")]
         public async Task<IActionResult> DeleteWebhook(string storeId, string webhookId)
         {
@@ -103,6 +121,7 @@ namespace BTCPayServer.Plugins.Webhooks.Controllers
         }
         private WebhookBlob ToModel(StoreWebhookBaseData create)
         {
+            var specificEvents = create.AuthorizedEvents?.SpecificEvents ?? Array.Empty<string>();
             return new WebhookBlob()
             {
                 Active = create.Enabled,
@@ -112,7 +131,9 @@ namespace BTCPayServer.Plugins.Webhooks.Controllers
                                     new AuthorizedWebhookEvents()
                                     {
                                         Everything = aed.Everything,
-                                        SpecificEvents = aed.SpecificEvents
+                                        SpecificEvents = specificEvents
+                                            .Distinct(StringComparer.Ordinal)
+                                            .ToArray()
                                     } :
                                     new AuthorizedWebhookEvents() { Everything = true },
                 AutomaticRedelivery = create.AutomaticRedelivery,
@@ -120,13 +141,15 @@ namespace BTCPayServer.Plugins.Webhooks.Controllers
         }
 
 
-        [HttpGet("~/api/v1/stores/{storeId}/webhooks/{webhookId}/deliveries/{deliveryId?}")]
+        [LegacyRoute("GET", "~/api/v1/stores/{storeId}/webhooks/{webhookId}/deliveries/{deliveryId?}")]
         [HttpGet("~/api/v1/webhooks/{webhookId}/deliveries/{deliveryId?}")]
         public async Task<IActionResult> ListDeliveries(string storeId, string webhookId, string deliveryId, int? count = null)
         {
             if (deliveryId is null)
             {
-                return Ok((await StoreRepository.GetWebhookDeliveries(CurrentStoreId, webhookId, count))
+                const int maxDeliveries = 100;
+                var limit = Math.Clamp(count ?? maxDeliveries, 1, maxDeliveries);
+                return Ok((await StoreRepository.GetWebhookDeliverySummaries(CurrentStoreId, webhookId, limit))
                         .Select(o => FromModel(o))
                         .ToList());
             }
@@ -138,7 +161,7 @@ namespace BTCPayServer.Plugins.Webhooks.Controllers
                 return Ok(FromModel(delivery));
             }
         }
-        [HttpPost("~/api/v1/stores/{storeId}/webhooks/{webhookId}/deliveries/{deliveryId}/redeliver")]
+        [LegacyRoute("POST", "~/api/v1/stores/{storeId}/webhooks/{webhookId}/deliveries/{deliveryId}/redeliver")]
         [HttpPost("~/api/v1/webhooks/{webhookId}/deliveries/{deliveryId}/redeliver")]
         public async Task<IActionResult> RedeliverWebhook(string storeId, string webhookId, string deliveryId)
         {
@@ -155,7 +178,7 @@ namespace BTCPayServer.Plugins.Webhooks.Controllers
             return this.CreateAPIError(409, "webhookdelivery-pruned", "This webhook delivery has been pruned, so it can't be redelivered");
         }
 
-        [HttpGet("~/api/v1/stores/{storeId}/webhooks/{webhookId}/deliveries/{deliveryId}/request")]
+        [LegacyRoute("GET", "~/api/v1/stores/{storeId}/webhooks/{webhookId}/deliveries/{deliveryId}/request")]
         [HttpGet("~/api/v1/webhooks/{webhookId}/deliveries/{deliveryId}/request")]
         public async Task<IActionResult> GetDeliveryRequest(string storeId, string webhookId, string deliveryId)
         {

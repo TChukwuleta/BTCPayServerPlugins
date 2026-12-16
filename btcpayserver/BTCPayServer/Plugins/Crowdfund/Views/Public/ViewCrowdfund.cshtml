@@ -1,20 +1,14 @@
 @model BTCPayServer.Plugins.Crowdfund.Models.ViewCrowdfundViewModel
 @using BTCPayServer.Plugins.Crowdfund.Models
-@inject BTCPayServer.Services.BTCPayServerEnvironment Env
 @inject BTCPayServer.Security.ContentSecurityPolicies Csp
 @{
-    ViewData["Title"] = Model.Title;
+    ViewData.SetTitle(Model.Title);
     ViewData["StoreBranding"] = Model.StoreBranding;
     Layout = null;
     Csp.UnsafeEval();
-    if (!string.IsNullOrEmpty(Model.DisqusShortname))
-    {
-        Csp.Add("script-src", $"https://{Model.DisqusShortname}.disqus.com");
-        Csp.Add("script-src", "https://c.disquscdn.com");
-    }
 }
 <!DOCTYPE html>
-<html lang="@Model.HtmlLang" class="h-100" @(Env.IsDeveloping ? " data-devenv" : "") id="Crowdfund-@Model.AppId">
+<html use-translations class="h-100" asp-devenv id="Crowdfund-@Model.AppId">
 <head>
     <partial name="LayoutHead" />
     <link href="~/vendor/bootstrap-vue/bootstrap-vue.min.css" asp-append-version="true" rel="stylesheet" />
@@ -92,14 +86,14 @@
             }
             @if (!Model.Started && Model.StartDate.HasValue)
             {
-                <h6 class="text-muted fst-italic mt-3" v-if="!started && srvModel.startDate" v-b-tooltip :title="startDate" v-text="`Starts in ${startDiff}`" data-test="time-state">
-                    @StringLocalizer["Starts {0}", TimeZoneInfo.ConvertTimeFromUtc(Model.StartDate.Value, TimeZoneInfo.Local)]
+                <h6 class="text-muted fst-italic mt-3" v-if="!started && srvModel.startDate" v-b-tooltip :title="startDate" data-test="time-state">
+                    <span text-translate="true">Starts in</span> <span v-text="startDiff"></span>
                 </h6>
             }
             else if (Model.Started && !Model.Ended && Model.EndDate.HasValue)
             {
-                <h6 class="text-muted fst-italic mt-3" v-if="started && !ended && srvModel.endDate" v-b-tooltip :title="endDate" v-text="`Ends in ${endDiff}`" data-test="time-state">
-                    @StringLocalizer["Ends {0}", TimeZoneInfo.ConvertTimeFromUtc(Model.EndDate.Value, TimeZoneInfo.Local)]
+                <h6 class="text-muted fst-italic mt-3" v-if="started && !ended && srvModel.endDate" v-b-tooltip :title="endDate" data-test="time-state">
+                    <span text-translate="true">Ends in</span> <span v-text="endDiff"></span>
                 </h6>
             }
             else if (Model.Started && !Model.Ended && !Model.EndDate.HasValue)
@@ -141,7 +135,7 @@
         <div class="row py-2 text-center crowdfund-stats">
             <div class="col-sm border-end p-3 text-center" id="crowdfund-body-raised-amount">
                 <h3 v-text="`${raisedAmount} ${targetCurrency}`">@Math.Round(Model.Info.CurrentAmount + Model.Info.CurrentPendingAmount, Model.CurrencyData.Divisibility) @Model.TargetCurrency</h3>
-                <h5 class="text-muted fst-italic mb-0">Raised</h5>
+                <h5 class="text-muted fst-italic mb-0" text-translate="true">Raised</h5>
                 <b-tooltip target="crowdfund-body-raised-amount" v-if="paymentStats && paymentStats.length > 0" class="only-for-js">
                     <ul class="p-0 text-uppercase">
                         <li v-for="stat of paymentStats" class="list-unstyled">
@@ -153,7 +147,7 @@
 
             <div class="col-sm border-end p-3 text-center" id="crowdfund-body-goal-raised">
                 <h3 v-text="`${percentageRaisedAmount}%`">@Math.Round(Model.Info.PendingProgressPercentage.GetValueOrDefault(0) + Model.Info.ProgressPercentage.GetValueOrDefault(0))%</h3>
-                <h5 class="text-muted fst-italic mb-0">Of Goal</h5>
+                <h5 class="text-muted fst-italic mb-0" text-translate="true">Of Goal</h5>
                 <b-tooltip target="crowdfund-body-goal-raised" v-if="srvModel.resetEvery !== 'Never'" class="only-for-js">
                     Goal resets every {{srvModel.resetEveryAmount}} {{srvModel.resetEvery}} {{srvModel.resetEveryAmount>1?'s': ''}}
                 </b-tooltip>
@@ -213,21 +207,14 @@
 
         <div class="row mt-4 justify-content-between gap-5">
             <div :class="{ 'col-lg-7 col-sm-12': hasPerks, 'col-12': !hasPerks }" id="crowdfund-body-description-container">
-                <template v-if="srvModel.disqusEnabled && srvModel.disqusShortname">
-                    <b-tabs>
-                        <b-tab title="Details" active>
-                            <div class="overflow-hidden pt-3" v-html="srvModel.description" id="crowdfund-body-description">
-                            </div>
-                        </b-tab>
-                        <b-tab title="Discussion">
-                            <div id="disqus_thread" class="mt-4"></div>
-                        </b-tab>
-                    </b-tabs>
-                </template>
-                <template v-else>
-                    <div class="overflow-hidden" v-html="srvModel.description" id="crowdfund-body-description">
-                    </div>
-                </template>
+                @if (Model.SimpleDisplay)
+                {
+                    <div class="overflow-hidden" id="crowdfund-body-description">@Safe.RawRichText(Model.Description)</div>
+                }
+                else
+                {
+                    <div class="overflow-hidden" id="crowdfund-body-description" v-html="srvModel.description"></div>
+                }
             </div>
             <div class="col-lg-4 col-sm-12" id="crowdfund-body-contribution-container" v-if="hasPerks">
                 <contribute :target-currency="srvModel.targetCurrency"
@@ -243,7 +230,7 @@
         <noscript v-pre>
             <div class="row justify-content-between">
                 <div class="col-md-7  col-sm-12">
-                    <div class="overflow-hidden">@Safe.Raw(Model.Description)</div>
+                    <div class="overflow-hidden">@Safe.RawRichText(Model.Description)</div>
                 </div>
                 <div class="col-md-4 col-sm-12">
                     <partial name="/Plugins/Crowdfund/Views/Public/ContributeForm.cshtml" model="@(new ContributeToCrowdfund { ViewCrowdfundViewModel = Model, RedirectToCheckout = true })" />
@@ -260,7 +247,7 @@
             </contribute>
         </b-modal>
         <footer class="store-footer">
-            <p class="text-muted" v-text="`Updated ${lastUpdated}`">Updated @Model.Info.LastUpdated</p>
+            <p class="text-muted"><span text-translate="true">Updated</span> <span v-text="lastUpdated">@Model.Info.LastUpdated</span></p>
             <a class="store-powered-by" href="https://btcpayserver.org" target="_blank" rel="noreferrer noopener">
                 <span text-translate="true">Powered by</span> <partial name="_StoreFooterLogo" />
             </a>
@@ -347,7 +334,7 @@
                 </div>
                 <div class="card-footer d-flex justify-content-between" v-if="perk.sold || perk.inventory != null">
                     <span v-if="perk.inventory != null && perk.inventory > 0" class="text-center text-muted">{{new Intl.NumberFormat().format(perk.inventory)}} left</span>
-                    <span v-if="perk.inventory != null && perk.inventory <= 0" class="text-center text-muted">Sold out</span>
+                    <span v-if="perk.inventory != null && perk.inventory <= 0" class="text-center text-muted" text-translate="true">Sold out</span>
                     <span v-if="perk.sold">{{new Intl.NumberFormat().format(perk.sold)}} Contributor{{perk.sold === 1 ? "": "s"}}</span>
                     <span v-if="perk.value">{{formatAmount(perk.value, srvModel.currencyData.divisibility)}} {{targetCurrency}} total</span>
                 </div>

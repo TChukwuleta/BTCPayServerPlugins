@@ -159,17 +159,23 @@ namespace BTCPayServer.Controllers.Greenfield
                 throw ErrorLightningNodeNotConfiguredForStore();
             if (existing.GetExternalLightningUrl() is {} connectionString)
             {
-                return Task.FromResult(_lightningClientFactory.Create(connectionString, network));
+                return Task.FromResult(_lightningClientFactory.Create(connectionString, network,
+                    existing.IsUnsafeConnectionAllowed()));
             }
             else if (existing.IsInternalNode &&
             _lightningNetworkOptions.Value.InternalLightningByCryptoCode.TryGetValue(network.CryptoCode,
             out var internalLightningNode))
             {
+                // By design, attaching the internal node delegates invoice/payment reads to authorized store members.
+                // LightningLikePaymentHandler.ValidatePaymentMethodConfig requires admin authorization to attach it,
+                // unless an admin explicitly enables AllowLightningInternalNodeForAll.
+                // These reads are node-wide, not isolated by store, including invoices/payments from other stores
+                // sharing the node. Only operations marked doingAdminThings require the caller to remain an admin.
                 if (!User.IsInRole(Roles.ServerAdmin) && doingAdminThings)
                 {
                     throw ErrorShouldBeAdminForInternalNode();
                 }
-                return Task.FromResult(internalLightningNode);
+                return Task.FromResult(_lightningClientFactory.Create(internalLightningNode, network, true));
             }
             throw ErrorLightningNodeNotConfiguredForStore();
         }

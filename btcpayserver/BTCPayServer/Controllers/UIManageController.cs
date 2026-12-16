@@ -10,15 +10,18 @@ using BTCPayServer.Data;
 using BTCPayServer.Events;
 using BTCPayServer.Fido2;
 using BTCPayServer.Models.ManageViewModels;
+using BTCPayServer.Plugins.Translations;
 using BTCPayServer.Security.Greenfield;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Stores;
+using BTCPayServer.Storage.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Rendering;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
+using NicolasDorier.RateLimits;
 
 namespace BTCPayServer.Controllers
 {
@@ -37,11 +40,13 @@ namespace BTCPayServer.Controllers
         private readonly CallbackGenerator _callbackGenerator;
         private readonly IHtmlHelper Html;
         private readonly UserService _userService;
+        private readonly BTCPayServerSecurityStampValidator.SecurityStampInvalidator _securityStampInvalidator;
         private readonly UriResolver _uriResolver;
-        private readonly IFileService _fileService;
+        private readonly FileService _fileService;
         private readonly EventAggregator _eventAggregator;
         private readonly PermissionService _permissionService;
         readonly StoreRepository _StoreRepository;
+        private readonly LocalizerService _localizer;
         public IStringLocalizer StringLocalizer { get; }
 
         public UIManageController(
@@ -57,11 +62,13 @@ namespace BTCPayServer.Controllers
           CallbackGenerator callbackGenerator,
           UserService userService,
           UriResolver uriResolver,
-          IFileService fileService,
+          FileService fileService,
           IStringLocalizer stringLocalizer,
           IHtmlHelper htmlHelper,
           EventAggregator eventAggregator,
-          PermissionService permissionService)
+          PermissionService permissionService,
+          LocalizerService localizer,
+          BTCPayServerSecurityStampValidator.SecurityStampInvalidator securityStampInvalidator)
         {
             _userManager = userManager;
             _signInManager = signInManager;
@@ -75,8 +82,10 @@ namespace BTCPayServer.Controllers
             Html = htmlHelper;
             _eventAggregator = eventAggregator;
             _userService = userService;
+            _securityStampInvalidator = securityStampInvalidator;
             _uriResolver = uriResolver;
             _fileService = fileService;
+            _localizer = localizer;
             _StoreRepository = storeRepository;
             StringLocalizer = stringLocalizer;
             _permissionService = permissionService;
@@ -88,16 +97,7 @@ namespace BTCPayServer.Controllers
             var user = await _userManager.GetUserAsync(User);
             if (user == null)
                 return NotFound();
-            var blob = user.GetBlob() ?? new();
-            var model = new IndexViewModel
-            {
-                Email = user.Email,
-                Name = blob.Name,
-                ImageUrl = string.IsNullOrEmpty(blob.ImageUrl) ? null : await _uriResolver.Resolve(Request.GetAbsoluteRootUri(), UnresolvedUri.Create(blob.ImageUrl)),
-                EmailConfirmed = user.EmailConfirmed,
-                RequiresEmailConfirmation = user.RequiresEmailConfirmation
-            };
-            return View(model);
+            return View(await GetIndexViewModel(user));
         }
 
         [HttpGet]
@@ -151,9 +151,22 @@ namespace BTCPayServer.Controllers
             if (user == null)
                 return NotFound();
 
+            var langTranslation = string.IsNullOrEmpty(model.LangTranslation) ? null : model.LangTranslation;
+            if (langTranslation is not null && !LocalizerService.IsInstalledTranslation(langTranslation, await _localizer.GetTranslations()))
+            {
+                ModelState.AddModelError(nameof(model.LangTranslation), StringLocalizer["The selected language is not installed on this server."].Value);
+                return View(await GetIndexViewModel(user, model));
+            }
             bool needUpdate = false;
             var email = user.Email;
-            if (model.Email != email)
+            var setNewEmail = model.Email != email && ModelState.IsValid;
+            if (setNewEmail && !await _userManager.CheckPasswordWithLockoutAsync(user, model.CurrentPassword))
+            {
+                ModelState.AddModelError(nameof(model.CurrentPassword), StringLocalizer["The current password is not correct."].Value);
+                return View(await GetIndexViewModel(user, model));
+            }
+
+            if (setNewEmail)
             {
                 if (!(await _userManager.FindByEmailAsync(model.Email) is null))
                 {
@@ -174,9 +187,21 @@ namespace BTCPayServer.Controllers
             }
 
             var blob = user.GetBlob() ?? new();
+            if (blob.AllowGreenfieldBasicAuth != model.AllowGreenfieldBasicAuth)
+            {
+                blob.AllowGreenfieldBasicAuth = model.AllowGreenfieldBasicAuth;
+                needUpdate = true;
+            }
+
             if (blob.Name != model.Name)
             {
                 blob.Name = model.Name;
+                needUpdate = true;
+            }
+
+            if (blob.LangTranslation != langTranslation)
+            {
+                blob.LangTranslation = langTranslation;
                 needUpdate = true;
             }
 
@@ -208,12 +233,13 @@ namespace BTCPayServer.Controllers
             user.SetBlob(blob);
             if (!ModelState.IsValid)
             {
-                return View(model);
+                return View(await GetIndexViewModel(user, model));
             }
 
             if (needUpdate && await _userManager.UpdateAsync(user) is { Succeeded: true })
             {
                 _eventAggregator.Publish(new UserEvent.Updated(user));
+                _localizer.SetUserLanguage(user.Id, blob.LangTranslation);
                 TempData[WellKnownTempData.SuccessMessage] = StringLocalizer["Your profile has been updated"].Value;
             }
             else
@@ -226,16 +252,22 @@ namespace BTCPayServer.Controllers
 
         [HttpPost]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> SendVerificationEmail(IndexViewModel model)
+        public async Task<IActionResult> SendVerificationEmail(IndexViewModel model, [FromServices] IRateLimitService rateLimitService)
         {
-            if (!ModelState.IsValid)
-            {
-                return View(nameof(Index), model);
-            }
-
             var user = await _userManager.GetUserAsync(User);
             if (user == null)
                 return NotFound();
+
+            if (!user.RequiresEmailConfirmation || user.EmailConfirmed)
+                return RedirectToAction(nameof(Index));
+
+            if (!ModelState.IsValid)
+            {
+                return View(nameof(Index), await GetIndexViewModel(user, model));
+            }
+
+            if (!await rateLimitService.Throttle(ZoneLimits.ForgotPassword, $"verification-email:{user.Id}", HttpContext.RequestAborted))
+                return new TooManyRequestsResult(ZoneLimits.ForgotPassword);
 
             var callbackUrl = await _callbackGenerator.ForEmailConfirmation(user);
             _eventAggregator.Publish(new UserEvent.ConfirmationEmailRequested(user, callbackUrl));
@@ -273,6 +305,12 @@ namespace BTCPayServer.Controllers
             if (user == null)
                 return NotFound();
 
+            if (!await _userManager.CheckPasswordWithLockoutAsync(user, model.OldPassword))
+            {
+                ModelState.AddModelError(nameof(model.OldPassword), StringLocalizer["The current password is not correct."].Value);
+                return View(model);
+            }
+
             var changePasswordResult = await _userManager.ChangePasswordAsync(user, model.OldPassword, model.NewPassword);
             if (!changePasswordResult.Succeeded)
             {
@@ -280,6 +318,7 @@ namespace BTCPayServer.Controllers
                 return View(model);
             }
 
+            _securityStampInvalidator.Invalidate(user.Id);
             await _signInManager.SignInAsync(user, isPersistent: false);
             _logger.LogInformation("User changed their password successfully");
             TempData[WellKnownTempData.SuccessMessage] = StringLocalizer["Your password has been changed."].Value;
@@ -347,6 +386,30 @@ namespace BTCPayServer.Controllers
         }
 
         #region Helpers
+
+        private async Task<IndexViewModel> GetIndexViewModel(ApplicationUser user, IndexViewModel model = null)
+        {
+            var blob = user.GetBlob() ?? new();
+            model ??= new IndexViewModel
+            {
+                Email = user.Email,
+                Name = blob.Name,
+                AllowGreenfieldBasicAuth = blob.AllowGreenfieldBasicAuth,
+                LangTranslation = blob.LangTranslation
+            };
+
+            var translations = (await _localizer.GetTranslationsSelectList()).ToList();
+            translations.Insert(0, new SelectListItem(
+                StringLocalizer["Server default ({0})", _localizer.ServerLanguage].Value, ""));
+            model.LangTranslations = translations;
+            if (string.IsNullOrEmpty(model.LangTranslation) || !translations.Any(l => l.Value == model.LangTranslation))
+                model.LangTranslation = "";
+
+            model.ImageUrl = string.IsNullOrEmpty(blob.ImageUrl) ? null : await _uriResolver.Resolve(Request.GetAbsoluteRootUri(), UnresolvedUri.Create(blob.ImageUrl));
+            model.EmailConfirmed = user.EmailConfirmed;
+            model.RequiresEmailConfirmation = user.RequiresEmailConfirmation;
+            return model;
+        }
 
         private void AddErrors(IdentityResult result)
         {

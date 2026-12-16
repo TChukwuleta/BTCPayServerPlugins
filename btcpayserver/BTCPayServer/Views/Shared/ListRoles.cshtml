@@ -24,14 +24,18 @@
     var showInUseColumn = !Model.Roles.Any(r => r.IsUsed is null);
 }
 
-<div class="sticky-header">
-    <h2>@ViewData["Title"]</h2>
+<div class="sticky-header align-items-start">
+    <div class="d-flex flex-column gap-1 flex-grow-1">
+        <h2 class="mb-0">@ViewData["Title"]</h2>
+        <p class="text-secondary mb-0" text-translate="true">Roles define the permissions granted to store users.</p>
+    </div>
 	<a id="page-primary" text-translate="true" class="btn btn-primary" role="button" asp-controller="@(string.IsNullOrEmpty(storeId) ? "UIServer" : "UIStores")" asp-action="CreateOrEditRole" asp-route-role="create" asp-route-storeId="@storeId" permission="@permission">Add Role</a>
 </div>
 <partial name="_StatusMessage" />
 
-<div class="table-responsive">
-    <table class="table table-hover">
+<div class="settings-section">
+<div class="table-responsive settings-section__table">
+    <table class="table table-hover mb-0">
         <thead>
         <tr>
             <th>
@@ -117,7 +121,9 @@
                     <div class="d-inline-flex align-items-center gap-3">
                         @if (role.IsServerRole && Model.DefaultRole != role.Id)
                         {
-                            <a permission="@Policies.CanModifyServerSettings" asp-action="SetDefaultRole" asp-route-role="@role.Role" asp-controller="UIServer" id="SetDefault" text-translate="true">Set as default</a>
+                            <form method="post" permission="@Policies.CanModifyServerSettings" asp-action="SetDefaultRole" asp-route-role="@role.Role" asp-controller="UIServer" class="d-inline">
+                                <button type="submit" class="role-list__set-default btn btn-link p-0 align-baseline" text-translate="true">Set as default</button>
+                            </form>
                         }
                         <a permission="@(role.IsServerRole ? Policies.CanModifyServerSettings : Policies.CanModifyStoreSettings)" asp-action="CreateOrEditRole" asp-route-storeId="@(role.IsServerRole ? null : storeId)" asp-route-role="@role.Role" asp-controller="@(role.IsServerRole ? "UIServer" : "UIStores")" text-translate="true">Edit</a>
                         <a permission="@(role.IsServerRole ? Policies.CanModifyServerSettings : Policies.CanModifyStoreSettings)" asp-action="DeleteRole" asp-route-storeId="@(role.IsServerRole ? null : storeId)" asp-route-role="@role.Role" asp-controller="@(role.IsServerRole ? "UIServer" : "UIStores")" text-translate="true">Remove</a>
@@ -127,4 +133,5 @@
         }
         </tbody>
     </table>
+</div>
 </div>

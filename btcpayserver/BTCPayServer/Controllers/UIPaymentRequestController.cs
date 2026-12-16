@@ -9,6 +9,7 @@ using BTCPayServer.Abstractions.Form;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
+using BTCPayServer.Components.LabelSelector;
 using BTCPayServer.Data;
 using BTCPayServer.Events;
 using BTCPayServer.Filters;
@@ -16,9 +17,9 @@ using BTCPayServer.Forms;
 using BTCPayServer.Forms.Models;
 using BTCPayServer.Models;
 using BTCPayServer.Models.PaymentRequestViewModels;
-using BTCPayServer.Plugins.Wallets.Views.ViewModels;
 using BTCPayServer.PaymentRequest;
 using BTCPayServer.Plugins.Wallets;
+using BTCPayServer.Plugins.Wallets.Views.ViewModels;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Labels;
@@ -31,6 +32,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Localization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
+using NicolasDorier.RateLimits;
 using PaymentRequestData = BTCPayServer.Data.PaymentRequestData;
 using StoreData = BTCPayServer.Data.StoreData;
 
@@ -52,6 +54,7 @@ namespace BTCPayServer.Controllers
         private readonly UriResolver _uriResolver;
         private readonly BTCPayNetworkProvider _networkProvider;
         private readonly StoreLabelRepository _storeLabelRepository;
+        private readonly IRateLimitService _rateLimitService;
 
 
         public FormDataService FormDataService { get; }
@@ -73,7 +76,8 @@ namespace BTCPayServer.Controllers
             ViewLocalizer viewLocalizer,
             ApplicationDbContextFactory dbContextFactory,
             BTCPayNetworkProvider networkProvider,
-            StoreLabelRepository storeLabelRepository)
+            StoreLabelRepository storeLabelRepository,
+            IRateLimitService rateLimitService)
         {
             _InvoiceController = invoiceController;
             _handlers = handlers;
@@ -90,20 +94,20 @@ namespace BTCPayServer.Controllers
             ViewLocalizer = viewLocalizer;
             _networkProvider = networkProvider;
             _storeLabelRepository = storeLabelRepository;
+            _rateLimitService = rateLimitService;
         }
 
         [HttpGet("/stores/{storeId}/payment-requests")]
         [Authorize(Policy = Policies.CanViewPaymentRequests, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
         public async Task<IActionResult> GetPaymentRequests(string storeId, ListPaymentRequestsViewModel model = null)
         {
-            model = this.ParseListQuery(model ?? new ListPaymentRequestsViewModel());
+            model ??= new ListPaymentRequestsViewModel();
 
-            var timezoneOffset = model.TimezoneOffset ?? 0;
-            var fs = new SearchString(model.SearchTerm, timezoneOffset);
-            var textSearch = model.SearchText;
-            var startDate = fs.GetFilterDate("startdate", timezoneOffset);
-            var endDate   = fs.GetFilterDate("enddate",   timezoneOffset);
+            var fs = model.GetSearch();
+            if (model.FilterCommand is not null)
+                return model.Redirect(Request);
 
+            var period = fs.GetDateRange(TimeZoneInfo.Utc);
             var result = await _PaymentRequestRepository.FindPaymentRequests(new PaymentRequestQuery
             {
                 UserId = GetUserId(),
@@ -113,16 +117,14 @@ namespace BTCPayServer.Controllers
                 Status = fs.GetFilterArray("status")?.Select(s => Enum.Parse<PaymentRequestStatus>(s, true)).ToArray(),
                 IncludeArchived = fs.GetFilterBool("includearchived") ?? false,
                 SearchText = model.SearchText,
-                StartDate = startDate,
-                EndDate = endDate,
-                LabelFilter = model.LabelFilter
+                StartDate = period.StartDate,
+                EndDate = period.EndDate,
+                LabelFilter = fs.GetFilterArray("label")
             });
-
-            model.Search = fs;
-            model.SearchText = textSearch;
 
             var items = result.Select(data => new ViewPaymentRequestViewModel(data)
             {
+                ReferenceId = data.ReferenceId,
                 AmountFormatted = _displayFormatter.Currency(data.Amount, data.Currency)
             }).ToList();
 
@@ -149,7 +151,7 @@ namespace BTCPayServer.Controllers
 
             var allLabels = await _storeLabelRepository.GetStoreLabels(storeId, WalletObjectData.Types.PaymentRequest);
             model.Labels = allLabels
-                .Select(l => new TransactionTagModel
+                .Select(l => new LabelSelectorItemViewModel()
                 {
                     Text = l.Label,
                     Color = l.Color,
@@ -159,6 +161,7 @@ namespace BTCPayServer.Controllers
                 .ToList();
 
             model.Items = items;
+            ViewData.SetPageTimeZone(fs);
             return View(model);
         }
 
@@ -174,7 +177,7 @@ namespace BTCPayServer.Controllers
             if ((clonedPayReqId, payReqId) is (not null, null))
             {
                 paymentRequest = await _PaymentRequestRepository.FindPaymentRequest(clonedPayReqId, User.GetId());
-                if (paymentRequest is null)
+                if (paymentRequest is null || paymentRequest.StoreDataId != store.Id)
                     return NotFound();
             }
             else if ((clonedPayReqId, payReqId) is (null, not null))
@@ -327,6 +330,7 @@ namespace BTCPayServer.Controllers
 
         [HttpGet("{payReqId}")]
         [AllowAnonymous]
+        [Storefront]
         public async Task<IActionResult> ViewPaymentRequest(string payReqId)
         {
             var vm = await _PaymentRequestService.GetPaymentRequest(payReqId, GetUserId());
@@ -353,6 +357,7 @@ namespace BTCPayServer.Controllers
         [HttpGet("{payReqId}/form")]
         [HttpPost("{payReqId}/form")]
         [AllowAnonymous]
+        [Storefront]
         [XFrameOptions(XFrameOptionsAttribute.XFrameOptions.Unset)]
         public async Task<IActionResult> ViewPaymentRequestForm(string payReqId, FormViewModel viewModel)
         {
@@ -364,21 +369,13 @@ namespace BTCPayServer.Controllers
             }
 
             var prFormId = prBlob.FormId;
-            var formData = await FormDataService.GetForm(prFormId);
+            var formData = await FormDataService.GetCheckoutForm(result.StoreDataId, prFormId);
             if (formData is null)
             {
                 return RedirectToAction("PayPaymentRequest", new { payReqId });
             }
 
             var form = Form.Parse(formData.Config);
-            if (!string.IsNullOrEmpty(prBlob.Email))
-            {
-                var emailField = form.GetFieldByFullName("buyerEmail");
-                if (emailField is not null)
-                {
-                    emailField.Value = prBlob.Email;
-                }
-            }
 
             if (Request.Method == "POST" && Request.HasFormContentType)
             {
@@ -401,6 +398,9 @@ namespace BTCPayServer.Controllers
 
             viewModel.FormName = formData.Name;
             viewModel.Form = form;
+            viewModel.AspController = nameof(UIPaymentRequestController).TrimEnd("Controller", StringComparison.InvariantCulture);
+            viewModel.AspAction = nameof(ViewPaymentRequestForm);
+            viewModel.RouteParameters = new Dictionary<string, string> { { "payReqId", payReqId } };
 
             var storeBlob = result.StoreData.GetStoreBlob();
             viewModel.StoreBranding = await StoreBrandingViewModel.CreateAsync(Request, _uriResolver, storeBlob);
@@ -410,9 +410,14 @@ namespace BTCPayServer.Controllers
 
         [HttpGet("{payReqId}/pay")]
         [AllowAnonymous]
+        [Storefront]
         public async Task<IActionResult> PayPaymentRequest(string payReqId, bool redirectToInvoice = true,
             decimal? amount = null, CancellationToken cancellationToken = default)
         {
+            // Throttled here rather than with a filter, as PaymentRequestHub.Pay calls this action directly
+            if (await Throttle(cancellationToken))
+                return new TooManyRequestsResult(ZoneLimits.PublicInvoices);
+
             if (amount.HasValue && amount.Value <= 0)
             {
                 return BadRequest(StringLocalizer["Please provide an amount greater than 0"]);
@@ -436,7 +441,7 @@ namespace BTCPayServer.Controllers
 
             if (!result.FormSubmitted && !string.IsNullOrEmpty(result.FormId))
             {
-                var formData = await FormDataService.GetForm(result.FormId);
+                var formData = await FormDataService.GetCheckoutForm(result.StoreId, result.FormId);
                 if (formData is not null)
                 {
                     return RedirectToAction("ViewPaymentRequestForm", new { payReqId });
@@ -469,7 +474,7 @@ namespace BTCPayServer.Controllers
             {
                 if (redirectToInvoice)
                 {
-                    return RedirectToAction("Checkout", "UIInvoice", new { currentInvoice.Id });
+                    return this.RedirectToInvoiceCheckout(currentInvoice.Id);
                 }
 
                 return Ok(currentInvoice.Id);
@@ -482,7 +487,7 @@ namespace BTCPayServer.Controllers
                 var newInvoice = await _InvoiceController.CreatePaymentRequestInvoice(prData, amount, result.AmountDue, store!, Request, cancellationToken);
                 if (redirectToInvoice)
                 {
-                    return RedirectToAction("Checkout", "UIInvoice", new { invoiceId = newInvoice.Id });
+                    return this.RedirectToInvoiceCheckout(newInvoice.Id);
                 }
 
                 return Ok(newInvoice.Id);
@@ -495,6 +500,7 @@ namespace BTCPayServer.Controllers
 
         [HttpGet("{payReqId}/cancel")]
         [AllowAnonymous]
+        [Storefront]
         public async Task<IActionResult> CancelUnpaidPendingInvoice(string payReqId, bool redirect = true)
         {
             var result = await _PaymentRequestService.GetPaymentRequest(payReqId, GetUserId());
@@ -519,7 +525,8 @@ namespace BTCPayServer.Controllers
 
             foreach (var invoice in invoices)
             {
-                await _InvoiceRepository.MarkInvoiceStatus(invoice.Id, InvoiceStatus.Invalid);
+                if (!await _InvoiceRepository.MarkInvoiceStatus(invoice.Id, InvoiceStatus.Invalid))
+                    return BadRequest(StringLocalizer["The invoice could not be cancelled"]);
             }
 
             if (redirect)
@@ -531,7 +538,7 @@ namespace BTCPayServer.Controllers
             return Ok(StringLocalizer["Payment cancelled"]);
         }
 
-        [HttpGet("{payReqId}/archive")]
+        [HttpPost("{payReqId}/archive")]
         [Authorize(Policy = Policies.CanModifyPaymentRequests, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
         public async Task<IActionResult> TogglePaymentRequestArchival(string payReqId)
         {
@@ -565,6 +572,20 @@ namespace BTCPayServer.Controllers
             await _PaymentRequestRepository.UpdatePaymentRequestStatus(payReqId, PaymentRequestStatus.Completed);
 
             return RedirectToAction("GetPaymentRequests", new { storeId = HttpContext.GetStoreData().Id });
+        }
+
+        [HttpGet("/stores/{storeId}/payment-requests/labels.json")]
+        public async Task<IActionResult> PaymentRequestLabelsJson(string storeId, bool excludeTypes = true)
+        {
+            var labels = await _storeLabelRepository.GetStoreLabels(storeId, WalletObjectData.Types.PaymentRequest);
+            return Ok(labels
+                .Where(l => !excludeTypes || !WalletObjectData.Types.AllTypes.Contains(l.Label))
+                .Select(l => new WalletLabelModel
+                {
+                    Label = l.Label,
+                    Color = l.Color,
+                    TextColor = ColorPalette.Default.TextColor(l.Color)
+                }));
         }
 
         [HttpGet("/stores/{storeId}/payment-requests/labels")]
@@ -645,6 +666,10 @@ namespace BTCPayServer.Controllers
         }
 
         private string GetUserId() => User.GetIdOrNull();
+
+        private async Task<bool> Throttle(CancellationToken cancellationToken) =>
+            HttpContext.Connection is { RemoteIpAddress: { } addr } &&
+            !await _rateLimitService.Throttle(ZoneLimits.PublicInvoices, addr.ToString(), cancellationToken);
 
         private PaymentRequestData GetCurrentPaymentRequest(string payReqId = null) =>
             HttpContext.GetPaymentRequestDataOrNull() is {} res

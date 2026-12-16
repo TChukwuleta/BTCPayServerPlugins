@@ -11,6 +11,7 @@ using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
 using BTCPayServer.HostedServices;
 using BTCPayServer.Payments;
+using BTCPayServer.Payments.Lightning;
 using BTCPayServer.Payouts;
 using BTCPayServer.Rating;
 using BTCPayServer.Security.Greenfield;
@@ -48,10 +49,8 @@ namespace BTCPayServer.Controllers.Greenfield
         private readonly BTCPayNetworkProvider _networkProvider;
         private readonly DefaultRulesCollection _defaultRules;
 
-        public LanguageService LanguageService { get; }
-
         public GreenfieldInvoiceController(UIInvoiceController invoiceController, InvoiceRepository invoiceRepository,
-            LinkGenerator linkGenerator, LanguageService languageService,
+            LinkGenerator linkGenerator,
             CurrencyNameTable currencyNameTable, RateFetcher rateProvider,
             InvoiceActivator invoiceActivator,
             PullPaymentHostedService pullPaymentService,
@@ -77,7 +76,6 @@ namespace BTCPayServer.Controllers.Greenfield
             _handlers = handlers;
             _networkProvider = networkProvider;
             _defaultRules = defaultRules;
-            LanguageService = languageService;
         }
 
         [Authorize(Policy = Policies.CanViewInvoices,
@@ -127,19 +125,19 @@ namespace BTCPayServer.Controllers.Greenfield
 
         [Authorize(Policy = Policies.CanViewInvoices,
             AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
-        [HttpGet("~/api/v1/stores/{storeId}/invoices/{invoiceId}")]
+        [LegacyRoute("GET", "~/api/v1/stores/{storeId}/invoices/{invoiceId}")]
         [HttpGet("~/api/v1/invoices/{invoiceId}")]
-        public async Task<IActionResult> GetInvoice(string? storeId, string invoiceId)
+        public async Task<IActionResult> GetInvoice(string? storeId, string invoiceId, [FromQuery] bool includePaymentMethods = false)
         {
             var invoice = HttpContext.GetInvoiceDataOrNull();
             if (invoice is null)
                 return InvoiceNotFound();
-            return Ok(ToModel(invoice));
+            return Ok(ToModel(invoice, includePaymentMethods));
         }
 
         [Authorize(Policy = Policies.CanModifyInvoices,
             AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
-        [HttpDelete("~/api/v1/stores/{storeId}/invoices/{invoiceId}")]
+        [LegacyRoute("DELETE", "~/api/v1/stores/{storeId}/invoices/{invoiceId}")]
         [HttpDelete("~/api/v1/invoices/{invoiceId}")]
         public async Task<IActionResult> ArchiveInvoice(string? storeId, string invoiceId)
         {
@@ -152,13 +150,17 @@ namespace BTCPayServer.Controllers.Greenfield
 
         [Authorize(Policy = Policies.CanModifyInvoices,
             AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
-        [HttpPut("~/api/v1/stores/{storeId}/invoices/{invoiceId}")]
+        [LegacyRoute("PUT", "~/api/v1/stores/{storeId}/invoices/{invoiceId}")]
         [HttpPut("~/api/v1/invoices/{invoiceId}")]
         public async Task<IActionResult> UpdateInvoice(string? storeId, string invoiceId, UpdateInvoiceRequest request)
         {
             if (HttpContext.GetInvoiceDataOrNull() is null)
                 return InvoiceNotFound();
-            var invoice = await _invoiceRepository.UpdateInvoiceMetadata(invoiceId, storeId ?? HttpContext.GetStoreData().Id, request.Metadata);
+            if (request.Metadata is not null)
+                await _invoiceRepository.UpdateInvoiceMetadata(invoiceId, m => InvoiceMetadata.FromJObject(request.Metadata));
+            var invoice = await _invoiceRepository.GetInvoice(invoiceId);
+            if (invoice is null)
+                return InvoiceNotFound();
             return Ok(ToModel(invoice));
         }
 
@@ -177,7 +179,23 @@ namespace BTCPayServer.Controllers.Greenfield
                 ModelState.AddModelError(nameof(request.Amount), $"The amount should less than {GreenfieldConstants.MaxAmount}.");
             }
             request.Checkout ??= new CreateInvoiceRequest.CheckoutOptions();
-            if (request.Checkout.PaymentMethods?.Any() is true)
+            if (request.Receipt?.PublicReceiptExpiration < TimeSpan.Zero ||
+                request.Receipt?.PublicReceiptExpiration > TimeSpan.FromDays(LengthLimits.MaxExpirationDays))
+                request.AddModelError(r => r.Receipt.PublicReceiptExpiration,
+                    $"PublicReceiptExpiration must be between 0 and {LengthLimits.MaxExpirationDays} days", this);
+            if (!string.IsNullOrEmpty(request.Checkout.RedirectURL) &&
+                (!Uri.TryCreate(request.Checkout.RedirectURL, UriKind.Absolute, out var redirectUri) ||
+                 redirectUri.Scheme is not ("http" or "https")))
+            {
+                request.AddModelError(invoiceRequest => invoiceRequest.Checkout.RedirectURL,
+                    "The redirect URL must be an absolute HTTP or HTTPS URL.", this);
+            }
+            if (request.Checkout.PaymentMethods?.Length > 100)
+            {
+                request.AddModelError(invoiceRequest => invoiceRequest.Checkout.PaymentMethods,
+                    "At most 100 payment methods are allowed.", this);
+            }
+            else if (request.Checkout.PaymentMethods?.Any() is true)
             {
                 for (int i = 0; i < request.Checkout.PaymentMethods.Length; i++)
                 {
@@ -198,26 +216,17 @@ namespace BTCPayServer.Controllers.Greenfield
                     "Expiration time must be at least 30 seconds", this);
             }
 
+            if (request.Checkout.Monitoring < TimeSpan.Zero)
+            {
+                request.AddModelError(invoiceRequest => invoiceRequest.Checkout.Monitoring,
+                    "Monitoring time must be 0 or more", this);
+            }
+
             if (request.Checkout.PaymentTolerance != null &&
                 (request.Checkout.PaymentTolerance < 0 || request.Checkout.PaymentTolerance > 100))
             {
                 request.AddModelError(invoiceRequest => invoiceRequest.Checkout.PaymentTolerance,
                     "PaymentTolerance can only be between 0 and 100 percent", this);
-            }
-
-            if (request.Checkout.DefaultLanguage != null)
-            {
-                var lang = LanguageService.FindLanguage(request.Checkout.DefaultLanguage);
-                if (lang == null)
-                {
-                    request.AddModelError(invoiceRequest => invoiceRequest.Checkout.DefaultLanguage,
-                    "The requested defaultLang does not exists, Browse the ~/misc/lang page of your BTCPay Server instance to see the list of supported languages.", this);
-                }
-                else
-                {
-                    // Ensure this is good case
-                    request.Checkout.DefaultLanguage = lang.Code;
-                }
             }
 
             if (!ModelState.IsValid)
@@ -235,9 +244,9 @@ namespace BTCPayServer.Controllers.Greenfield
             }
         }
 
-        [Authorize(Policy = Policies.CanModifyInvoices,
+        [Authorize(Policy = Policies.CanManageInvoiceStatus,
             AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
-        [HttpPost("~/api/v1/stores/{storeId}/invoices/{invoiceId}/status")]
+        [LegacyRoute("POST", "~/api/v1/stores/{storeId}/invoices/{invoiceId}/status")]
         [HttpPost("~/api/v1/invoices/{invoiceId}/status")]
         public async Task<IActionResult> MarkInvoiceStatus(string? storeId, string invoiceId,
             MarkInvoiceStatusRequest request)
@@ -260,7 +269,7 @@ namespace BTCPayServer.Controllers.Greenfield
 
         [Authorize(Policy = Policies.CanModifyInvoices,
             AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
-        [HttpPost("~/api/v1/stores/{storeId}/invoices/{invoiceId}/unarchive")]
+        [LegacyRoute("POST", "~/api/v1/stores/{storeId}/invoices/{invoiceId}/unarchive")]
         [HttpPost("~/api/v1/invoices/{invoiceId}/unarchive")]
         public async Task<IActionResult> UnarchiveInvoice(string? storeId, string invoiceId)
         {
@@ -283,7 +292,7 @@ namespace BTCPayServer.Controllers.Greenfield
 
         [Authorize(Policy = Policies.CanViewInvoices,
             AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
-        [HttpGet("~/api/v1/stores/{storeId}/invoices/{invoiceId}/payment-methods")]
+        [LegacyRoute("GET", "~/api/v1/stores/{storeId}/invoices/{invoiceId}/payment-methods")]
         [HttpGet("~/api/v1/invoices/{invoiceId}/payment-methods")]
         public async Task<IActionResult> GetInvoicePaymentMethods(string? storeId, string invoiceId, bool onlyAccountedPayments = true, bool includeSensitive = false)
         {
@@ -299,7 +308,7 @@ namespace BTCPayServer.Controllers.Greenfield
 
         [Authorize(Policy = Policies.CanViewInvoices,
             AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
-        [HttpPost("~/api/v1/stores/{storeId}/invoices/{invoiceId}/payment-methods/{paymentMethod}/activate")]
+        [LegacyRoute("POST", "~/api/v1/stores/{storeId}/invoices/{invoiceId}/payment-methods/{paymentMethod}/activate")]
         [HttpPost("~/api/v1/invoices/{invoiceId}/payment-methods/{paymentMethod}/activate")]
         public async Task<IActionResult> ActivateInvoicePaymentMethod(string? storeId, string invoiceId, string paymentMethod)
         {
@@ -316,7 +325,7 @@ namespace BTCPayServer.Controllers.Greenfield
 
         [Authorize(Policy = Policies.CanCreateNonApprovedPullPayments,
             AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
-        [HttpPost("~/api/v1/stores/{storeId}/invoices/{invoiceId}/refund")]
+        [LegacyRoute("POST", "~/api/v1/stores/{storeId}/invoices/{invoiceId}/refund")]
         [HttpPost("~/api/v1/invoices/{invoiceId}/refund")]
         public async Task<IActionResult> RefundInvoice(
             string? storeId,
@@ -334,38 +343,53 @@ namespace BTCPayServer.Controllers.Greenfield
                 return this.CreateAPIError("non-refundable", "Cannot refund this invoice");
 
             PaymentPrompt? paymentPrompt = null;
-            PayoutMethodId? payoutMethodId = null;
-            if (request.PayoutMethodId is null)
-                request.PayoutMethodId = invoice.GetDefaultPaymentMethodId(store, _networkProvider)?.ToString();
 
-            if (request.PayoutMethodId is not null && PayoutMethodId.TryParse(request.PayoutMethodId, out payoutMethodId))
+            // `payoutMethods` (array) supersedes the deprecated single `payoutMethodId`.
+            // If neither is provided, fall back to the default payout method of the original invoice.
+            string?[] requestedPayoutMethods;
+#pragma warning disable CS0618 // Type or member is obsolete
+            var errorKey = request.PayoutMethods is not null ? nameof(request.PayoutMethods) : nameof(request.PayoutMethodId);
+            if (request.PayoutMethods is { } payoutMethods)
+                requestedPayoutMethods = payoutMethods;
+            else if (request.PayoutMethodId is { } legacyPayoutMethodId)
+                requestedPayoutMethods = [legacyPayoutMethodId];
+            else
+                requestedPayoutMethods = [invoice.GetDefaultPaymentMethodId(store, _networkProvider)?.ToString()];
+#pragma warning restore CS0618 // Type or member is obsolete
+
+            var supported = _payoutHandlers.GetSupportedPayoutMethods(store);
+            // When the caller explicitly provides `payoutMethods`, reject invalid/unsupported entries
+            // instead of silently dropping them (consistent with the pull payment endpoint).
+            var explicitlyRequested = request.PayoutMethods is not null;
+            var payoutMethodIds = new List<PayoutMethodId>();
+            foreach (var p in requestedPayoutMethods)
             {
-                var supported = _payoutHandlers.GetSupportedPayoutMethods(store);
-                if (supported.Contains(payoutMethodId))
+                if (p is not null && PayoutMethodId.TryParse(p, out var pmid) && supported.Contains(pmid))
                 {
-                    var paymentMethodId = invoice.GetClosestPaymentMethodId([payoutMethodId]);
-                    paymentPrompt = paymentMethodId is null ? null : invoice.GetPaymentPrompt(paymentMethodId);
+                    if (!payoutMethodIds.Contains(pmid))
+                        payoutMethodIds.Add(pmid);
                 }
+                else if (explicitlyRequested)
+                {
+                    ModelState.AddModelError(errorKey, $"Invalid or unsupported payout method: {p}");
+                }
+            }
+
+            if (payoutMethodIds.Count > 0)
+            {
+                var paymentMethodId = invoice.GetClosestPaymentMethodId(payoutMethodIds);
+                paymentPrompt = paymentMethodId is null ? null : invoice.GetPaymentPrompt(paymentMethodId);
             }
             if (paymentPrompt is null)
             {
-                ModelState.AddModelError(nameof(request.PayoutMethodId), "Please select one of the payment methods which were available for the original invoice");
+                ModelState.AddModelError(errorKey, "Please select one of the payment methods which were available for the original invoice");
             }
             if (request.RefundVariant is null)
                 ModelState.AddModelError(nameof(request.RefundVariant), "`refundVariant` is mandatory");
-            if (!ModelState.IsValid || paymentPrompt is null || payoutMethodId is null)
+            if (!ModelState.IsValid || paymentPrompt is null || payoutMethodIds.Count == 0)
                 return this.CreateValidationError(ModelState);
 
-            var accounting = paymentPrompt.Calculate();
-            var cryptoPaid = accounting.Paid;
-            var dueAmount = accounting.TotalDue;
-
-            // If no payment, but settled and marked, assume it has been fully paid
-            if (cryptoPaid is 0 && invoice is { Status: InvoiceStatus.Settled, ExceptionStatus: InvoiceExceptionStatus.Marked })
-            {
-                cryptoPaid = accounting.TotalDue;
-                dueAmount = 0;
-            }
+            var (cryptoPaid, dueAmount) = paymentPrompt.CalculateRefundableAmounts();
             var cdCurrency = _currencyNameTable.GetCurrencyData(invoice.Currency, true);
             var paidCurrency = Math.Round(cryptoPaid * paymentPrompt.Rate, cdCurrency.Divisibility);
             var rateResult = await _rateProvider.FetchRate(
@@ -379,7 +403,7 @@ namespace BTCPayServer.Controllers.Greenfield
             {
                 Name = request.Name ?? $"Refund {invoice.Id}",
                 Description = request.Description,
-                PayoutMethods = new[] { payoutMethodId.ToString() },
+                PayoutMethods = payoutMethodIds.Select(p => p.ToString()).ToArray(),
             };
 
             if (request.RefundVariant != RefundVariant.Custom)
@@ -392,6 +416,10 @@ namespace BTCPayServer.Controllers.Greenfield
             if (request.SubtractPercentage is < 0 or > 100)
             {
                 ModelState.AddModelError(nameof(request.SubtractPercentage), "Percentage must be a numeric value between 0 and 100");
+            }
+            if (paidAmount <= 0 && request.RefundVariant is RefundVariant.RateThen or RefundVariant.CurrentRate or RefundVariant.Fiat)
+            {
+                ModelState.AddModelError(nameof(request.RefundVariant), "There are no settled payments to refund");
             }
             if (!ModelState.IsValid)
             {
@@ -408,6 +436,12 @@ namespace BTCPayServer.Controllers.Greenfield
                     break;
 
                 case RefundVariant.CurrentRate:
+                    if (rateResult.BidAsk is null)
+                    {
+                        ModelState.AddModelError(nameof(request.RefundVariant),
+                            $"Impossible to fetch rate: {rateResult.EvaluatedRule}");
+                        return this.CreateValidationError(ModelState);
+                    }
                     createPullPayment.Currency = paymentPrompt.Currency;
                     createPullPayment.Amount = Math.Round(paidCurrency / rateResult.BidAsk.Bid, appliedDivisibility);
                     createPullPayment.AutoApproveClaims = true;
@@ -424,6 +458,10 @@ namespace BTCPayServer.Controllers.Greenfield
                     if (invoice.ExceptionStatus != InvoiceExceptionStatus.PaidOver)
                     {
                         ModelState.AddModelError(nameof(request.RefundVariant), "Invoice is not overpaid");
+                    }
+                    else if (Math.Round(paidAmount - dueAmount, appliedDivisibility) <= 0)
+                    {
+                        ModelState.AddModelError(nameof(request.RefundVariant), "The overpaid amount has not settled yet");
                     }
                     if (!ModelState.IsValid)
                     {
@@ -459,6 +497,9 @@ namespace BTCPayServer.Controllers.Greenfield
                         return this.CreateValidationError(ModelState);
                     }
 
+                    appliedDivisibility = string.Equals(request.CustomCurrency, paymentPrompt.Currency, StringComparison.OrdinalIgnoreCase)
+                        ? paymentPrompt.Divisibility
+                        : _currencyNameTable.GetCurrencyData(request.CustomCurrency, false).Divisibility;
                     createPullPayment.Currency = request.CustomCurrency;
                     createPullPayment.Amount = request.CustomAmount.Value;
                     createPullPayment.AutoApproveClaims = paymentPrompt.Currency == request.CustomCurrency;
@@ -475,18 +516,19 @@ namespace BTCPayServer.Controllers.Greenfield
                 var reduceByAmount = createPullPayment.Amount * (request.SubtractPercentage / 100);
                 createPullPayment.Amount = Math.Round(createPullPayment.Amount - reduceByAmount, appliedDivisibility);
             }
+            if (createPullPayment.Amount <= 0)
+            {
+                ModelState.AddModelError(nameof(request.RefundVariant), "Refund amount must be greater than 0");
+                return this.CreateValidationError(ModelState);
+            }
 
             createPullPayment.AutoApproveClaims = createPullPayment.AutoApproveClaims && (await _authorizationService.AuthorizeAsync(User, storeId ,Policies.CanCreatePullPayments)).Succeeded;
-            var ppId = await _pullPaymentService.CreatePullPayment(store, createPullPayment);
-
-            await using var ctx = _dbContextFactory.CreateContext();
-
-            ctx.Refunds.Add(new RefundData
+            var ppId = await _pullPaymentService.CreateRefundPullPayment(store, createPullPayment, invoice.Id, request.RefundVariant is RefundVariant.Custom);
+            if (ppId is null)
             {
-                InvoiceDataId = invoice.Id,
-                PullPaymentDataId = ppId
-            });
-            await ctx.SaveChangesAsync(cancellationToken);
+                ModelState.AddModelError(nameof(request.RefundVariant), "This invoice already has a refund which is not archived");
+                return this.CreateValidationError(ModelState);
+            }
 
             var pp = await _pullPaymentService.GetPullPayment(ppId, false);
             return this.Ok(CreatePullPaymentData(pp));
@@ -494,7 +536,7 @@ namespace BTCPayServer.Controllers.Greenfield
 
         [Authorize(Policy = Policies.CanCreateNonApprovedPullPayments,
     AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
-        [HttpGet("~/api/v1/stores/{storeId}/invoices/{invoiceId}/refund/{paymentMethodId}")]
+        [LegacyRoute("GET", "~/api/v1/stores/{storeId}/invoices/{invoiceId}/refund/{paymentMethodId}")]
         [HttpGet("~/api/v1/invoices/{invoiceId}/refund/{paymentMethodId}")]
         public async Task<IActionResult> GetInvoiceRefundTriggerData(string? storeId, string invoiceId, string paymentMethodId, CancellationToken cancellationToken)
         {
@@ -509,21 +551,12 @@ namespace BTCPayServer.Controllers.Greenfield
             if (paymentPrompt == null)
                 return this.CreateAPIError("invalid-payment-method", "Invalid payment method");
 
-            var accounting = paymentPrompt.Calculate();
-            var cryptoPaid = accounting.Paid;
-            var dueAmount = accounting.TotalDue;
-
-            // If no payment, but settled and marked, assume it has been fully paid
-            if (cryptoPaid is 0 && invoice is { Status: InvoiceStatus.Settled, ExceptionStatus: InvoiceExceptionStatus.Marked })
-            {
-                cryptoPaid = accounting.TotalDue;
-                dueAmount = 0;
-            }
+            var (cryptoPaid, dueAmount) = paymentPrompt.CalculateRefundableAmounts();
 
             var paymentMethodCurrency = paymentPrompt.Currency;
 
             var isPaidOver = invoice.ExceptionStatus == InvoiceExceptionStatus.PaidOver;
-            decimal? overpaidAmount = isPaidOver ? Math.Round(cryptoPaid - dueAmount, paymentPrompt.Divisibility) : null;
+            decimal? overpaidAmount = isPaidOver ? Math.Max(0, Math.Round(cryptoPaid - dueAmount, paymentPrompt.Divisibility)) : null;
             var cdCurrency = _currencyNameTable.GetCurrencyData(invoice.Currency, true);
 
             var paidAmount = Math.Round(cryptoPaid * paymentPrompt.Rate, cdCurrency.Divisibility);
@@ -598,6 +631,10 @@ namespace BTCPayServer.Controllers.Greenfield
                         var detailsObj = handler.ParsePaymentPromptDetails(details);
                         if (!includeSensitive)
                             handler.StripDetailsForNonOwner(detailsObj);
+                        // A different payment can settle the BTCPay invoice while this Lightning invoice is still unpaid.
+                        if (detailsObj is LigthningPaymentPromptDetails { Preimage: not null } lightning &&
+                            !payments.Any(p => p.Status == PaymentStatus.Settled && p.Id == lightning.PaymentHash?.ToString()))
+                            lightning.Preimage = null;
                         details = JToken.FromObject(detailsObj, handler.Serializer.ForAPI());
                     }
                     return new InvoicePaymentMethodDataModel
@@ -670,9 +707,10 @@ namespace BTCPayServer.Controllers.Greenfield
                 CreatedTime = entity.InvoiceTime,
                 Amount = entity.Price,
                 PaidAmount = Math.Round(entity.PaidAmount.Net, currencyNameTable.GetNumberFormatInfo(entity.Currency)?.CurrencyDecimalDigits ?? 2),
+                Rates = entity.GetInvoiceRates().Rates.ToDictionary(rate => rate.Key.ToString(), rate => rate.Value),
                 Type = entity.Type,
                 Id = entity.Id,
-                CheckoutLink = request is null ? null : linkGenerator.CheckoutLink(entity.Id, request.Scheme, request.Host, request.PathBase),
+                CheckoutLink = request is null ? null : linkGenerator.InvoiceCheckoutLink(entity.Id, request.GetRequestBaseUrl()),
                 Status = entity.Status,
                 AdditionalStatus = entity.ExceptionStatus,
                 Currency = entity.Currency,
@@ -687,8 +725,7 @@ namespace BTCPayServer.Controllers.Greenfield
                     PaymentMethods =
                         entity.GetPaymentPrompts().Select(method => method.PaymentMethodId.ToString()).ToArray(),
                     DefaultPaymentMethod = entity.DefaultPaymentMethod?.ToString(),
-                    SpeedPolicy = entity.SpeedPolicy,
-                    DefaultLanguage = entity.DefaultLanguage,
+                    SpeedPolicy = entity.SpeedPolicy.Normalize(),
                     RedirectAutomatically = entity.RedirectAutomatically,
                     RedirectURL = entity.RedirectURLTemplate
                 },

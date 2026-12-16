@@ -5,8 +5,10 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Extensions;
+using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Data.Payouts.LightningLike;
 using BTCPayServer.Events;
 using BTCPayServer.Lightning;
 using BTCPayServer.Logging;
@@ -100,16 +102,76 @@ namespace BTCPayServer.HostedServices
         }
         public async Task<string> CreatePullPayment(Data.StoreData store, CreatePullPaymentRequest create)
         {
+            await using var ctx = _dbContextFactory.CreateContext();
+            var pullPayment = BuildPullPayment(store, create);
+            ctx.PullPayments.Add(pullPayment);
+            await ctx.SaveChangesAsync();
+            return pullPayment.Id;
+        }
+
+        public Task<string> CreateRefundPullPayment(Data.StoreData store, CreatePullPaymentRequest create, string invoiceId)
+            => CreateRefundPullPayment(store, create, invoiceId, allowAdditionalRefund: true);
+
+        /// <summary>
+        /// Creates the refund pull payment of an invoice. Returns null when <paramref name="allowAdditionalRefund"/>
+        /// is false and the invoice already has a refund pull payment which is not archived.
+        /// </summary>
+        public async Task<string> CreateRefundPullPayment(Data.StoreData store, CreatePullPaymentRequest create, string invoiceId, bool allowAdditionalRefund)
+        {
+            var (id, created) = await GetOrCreateRefundPullPayment(store, create, invoiceId, allowAdditionalRefund);
+            return created ? id : null;
+        }
+
+        internal static Task<string> FindOpenRefundId(ApplicationDbContext ctx, string invoiceId, CancellationToken cancellationToken = default)
+            => ctx.Refunds.Where(r => r.InvoiceDataId == invoiceId && !r.PullPaymentData.Archived)
+                          .OrderByDescending(r => r.PullPaymentData.StartDate)
+                          .Select(r => r.PullPaymentDataId)
+                          .FirstOrDefaultAsync(cancellationToken);
+
+        internal async Task<(string Id, bool Created)> GetOrCreateRefundPullPayment(Data.StoreData store, CreatePullPaymentRequest create,
+            string invoiceId, bool allowAdditionalRefund = false)
+        {
+            Data.PullPaymentData pullPayment = null;
+            await using var strategyContext = _dbContextFactory.CreateContext();
+            var result = await strategyContext.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+            {
+                await using var ctx = _dbContextFactory.CreateContext();
+                await using var transaction = await ctx.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted);
+                await ctx.Database.ExecuteSqlInterpolatedAsync($"""
+                    SELECT 1 FROM "Invoices" WHERE "Id" = {invoiceId} FOR UPDATE
+                    """);
+                if (pullPayment is not null && await ctx.Refunds.AnyAsync(r => r.PullPaymentDataId == pullPayment.Id))
+                    return (Id: pullPayment.Id, Created: true);
+                if (!allowAdditionalRefund && await FindOpenRefundId(ctx, invoiceId) is { } existingId)
+                    return (Id: existingId, Created: false);
+
+                pullPayment ??= BuildPullPayment(store, create);
+                ctx.PullPayments.Add(pullPayment);
+                ctx.Refunds.Add(new RefundData()
+                {
+                    InvoiceDataId = invoiceId,
+                    PullPaymentDataId = pullPayment.Id
+                });
+                await ctx.SaveChangesAsync();
+                await transaction.CommitAsync();
+                return (Id: pullPayment.Id, Created: true);
+            });
+            if (result.Created && await _invoiceRepository.GetInvoice(invoiceId) is { } invoice)
+                _eventAggregator.Publish(new Events.InvoiceEvent(invoice, Events.InvoiceEvent.Refund) { PullPaymentId = result.Id });
+            return result;
+        }
+
+        private Data.PullPaymentData BuildPullPayment(Data.StoreData store, CreatePullPaymentRequest create)
+        {
+            ArgumentNullException.ThrowIfNull(create);
             var supported = this._handlers.GetSupportedPayoutMethods(store);
             create.PayoutMethods ??= supported.Select(s => s.ToString()).ToArray();
             create.PayoutMethods = create.PayoutMethods.Where(pm => _handlers.Support(PayoutMethodId.Parse(pm))).ToArray();
             if (create.PayoutMethods.Length == 0)
                 throw new InvalidOperationException("request.PayoutMethods should have at least one payout method");
 
-            ArgumentNullException.ThrowIfNull(create);
             if (create.Amount <= 0.0m)
                 throw new ArgumentException("Amount out of bound", nameof(create));
-            using var ctx = this._dbContextFactory.CreateContext();
             var o = new Data.PullPaymentData();
             o.StartDate = create.StartsAt is DateTimeOffset date
                 ? date
@@ -134,9 +196,7 @@ namespace BTCPayServer.HostedServices
                 },
                 BOLT11Expiration = create.BOLT11Expiration ?? store.GetStoreBlob().RefundBOLT11Expiration
             });
-            ctx.PullPayments.Add(o);
-            await ctx.SaveChangesAsync();
-            return o.Id;
+            return o;
         }
 
         public class PayoutQuery
@@ -296,7 +356,8 @@ namespace BTCPayServer.HostedServices
             ILogger<PullPaymentHostedService> logger,
             Logs logs,
             DisplayFormatter displayFormatter,
-            CurrencyNameTable currencyNameTable) : base(logs)
+            CurrencyNameTable currencyNameTable,
+            Services.Invoices.InvoiceRepository invoiceRepository) : base(logs)
         {
             _dbContextFactory = dbContextFactory;
             _jsonSerializerSettings = jsonSerializerSettings;
@@ -309,6 +370,7 @@ namespace BTCPayServer.HostedServices
             _logger = logger;
             _currencyNameTable = currencyNameTable;
             _displayFormatter = displayFormatter;
+            _invoiceRepository = invoiceRepository;
         }
 
         Channel<object> _Channel;
@@ -323,6 +385,7 @@ namespace BTCPayServer.HostedServices
         private readonly ILogger<PullPaymentHostedService> _logger;
         private readonly CurrencyNameTable _currencyNameTable;
         private readonly DisplayFormatter _displayFormatter;
+        private readonly Services.Invoices.InvoiceRepository _invoiceRepository;
         private readonly CompositeDisposable _subscriptions = new CompositeDisposable();
 
         internal override Task[] InitializeTasks()
@@ -401,6 +464,8 @@ namespace BTCPayServer.HostedServices
         private async Task HandleTopUp(TopUpRequest topUp)
         {
             var pp = await this.GetPullPayment(topUp.PullPaymentId, false);
+            if (pp is null)
+                return;
             using var ctx = _dbContextFactory.CreateContext();
 
             var payout = new Data.PayoutData()
@@ -452,8 +517,8 @@ namespace BTCPayServer.HostedServices
                 if (explicitRateRule is null)
                 {
                     var storeBlob = payout.StoreData.GetStoreBlob();
-                    var rules = storeBlob.GetRateRules(_defaultRules);
                     storeBlob.Spread = 0.0m;
+                    var rules = storeBlob.GetRateRules(_defaultRules);
                     rule = rules.GetRuleFor(currencyPair);
                 }
                 else
@@ -528,7 +593,17 @@ namespace BTCPayServer.HostedServices
                 var dest = await payoutHandler.ParseClaimDestination(payoutBlob.Destination, default);
                 decimal minimumCryptoAmount =
                     await payoutHandler.GetMinimumPayoutAmount(dest.destination);
-                if (cryptoAmount < minimumCryptoAmount)
+                var isLnurl = dest.destination is LNURLPayClaimDestinaton;
+                var divisibility = payoutHandler is LightningLikePayoutHandler && !isLnurl
+                    ? network.Divisibility + 3
+                    : network.Divisibility;
+                // Strike does not support sub-satoshi Lightning Address payments and rounds the
+                // generated invoice to whole satoshis (https://github.com/btcpayserver/btcpayserver/issues/7702).
+                // Round down so split claims cannot amplify the sub-satoshi difference into an overpayment.
+                var roundedAmount = isLnurl
+                    ? Extensions.RoundDown(cryptoAmount, divisibility)
+                    : Extensions.RoundUp(cryptoAmount, divisibility);
+                if (cryptoAmount < minimumCryptoAmount || roundedAmount < minimumCryptoAmount)
                 {
                     req.Completion.TrySetResult(new PayoutApproval.ApprovalResult(PayoutApproval.Result.TooLowAmount, null));
                     payout.State = PayoutState.Cancelled;
@@ -536,8 +611,7 @@ namespace BTCPayServer.HostedServices
                     return;
                 }
 
-                payout.Amount = Extensions.RoundUp(cryptoAmount,
-                    network.Divisibility);
+                payout.Amount = roundedAmount;
                 await ctx.SaveChangesAsync();
 
                 _eventAggregator.Publish(new PayoutEvent(PayoutEvent.PayoutEventType.Approved, payout));
@@ -562,7 +636,16 @@ namespace BTCPayServer.HostedServices
                     return;
                 }
 
-                if (payout.State == PayoutState.Completed)
+                if (req.Request.ExpectedState is { } expectedState &&
+                    (payout.State != expectedState ||
+                     (req.Request.MatchExpectedProof &&
+                      !JToken.DeepEquals(payout.GetProofBlobJson(), req.Request.ExpectedProof))))
+                {
+                    req.Completion.SetResult(MarkPayoutRequest.PayoutPaidResult.InvalidState);
+                    return;
+                }
+
+                if (payout.State is PayoutState.Completed or PayoutState.Cancelled)
                 {
                     req.Completion.SetResult(MarkPayoutRequest.PayoutPaidResult.InvalidState);
                     return;
@@ -578,7 +661,7 @@ namespace BTCPayServer.HostedServices
                         payout.SetProofBlob(req.Request.Proof);
                         break;
                     default:
-                        payout.SetProofBlob(null);
+                        payout.SetProofBlob(req.Request.RestoreProof ? req.Request.Proof : null);
                         break;
                 }
                 payout.State = req.Request.State;
@@ -746,7 +829,7 @@ namespace BTCPayServer.HostedServices
                     }
 
                     req.Completion.TrySetResult(response);
-                    await _notificationSender.SendNotification(new StoreScope(payout.StoreDataId),
+                    await _notificationSender.SendNotification(new StoreScope(payout.StoreDataId) { Policy = Policies.CanViewPayouts },
                         new PayoutNotification()
                         {
                             StoreId = payout.StoreDataId,
@@ -781,11 +864,11 @@ namespace BTCPayServer.HostedServices
                             .Where(pp => cancel.PullPaymentIds.Contains(pp.Id) && cancel.StoreIds.Contains(pp.StoreId))
                             .Select(pp => pp.Id)
                             .ToListAsync()).ToArray();
-                    foreach (var ppId in ppIds)
-                    {
-                        ctx.PullPayments.Attach(new Data.PullPaymentData() { Id = ppId, Archived = true })
-                            .Property(o => o.Archived).IsModified = true;
-                    }
+                    var archivedPullPayments = await ctx.PullPayments
+                        .Where(pp => ppIds.Contains(pp.Id))
+                        .ToListAsync();
+                    foreach (var pp in archivedPullPayments)
+                        pp.Archived = true;
                     payouts = await ctx.Payouts
                         .Where(p => ppIds.Contains(p.PullPaymentDataId))
                         .ToListAsync();
@@ -943,6 +1026,19 @@ namespace BTCPayServer.HostedServices
         public JObject Proof { get; set; }
         public PayoutState State { get; set; } = PayoutState.Completed;
         public PayoutBlob UpdateBlob { get; internal set; }
+        public PayoutState? ExpectedState { get; internal set; }
+        private JObject _expectedProof;
+        public JObject ExpectedProof
+        {
+            get => _expectedProof;
+            internal set
+            {
+                _expectedProof = value;
+                MatchExpectedProof = true;
+            }
+        }
+        internal bool MatchExpectedProof { get; private set; }
+        internal bool RestoreProof { get; set; }
 
         public static string GetErrorMessage(PayoutPaidResult result)
         {

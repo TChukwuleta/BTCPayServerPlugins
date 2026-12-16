@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Controllers;
 using NBitcoin;
+using NBitcoin.DataEncoders;
 
 namespace BTCPayServer.Configuration
 {
@@ -38,7 +39,7 @@ namespace BTCPayServer.Configuration
             var serviceUri = connectionString.Server.IsAbsoluteUri ? connectionString.Server : ToRelative(absoluteUrlBase, connectionString.Server.ToString());
             var isSecure = network != ChainName.Mainnet ||
                        serviceUri.Scheme == "https" ||
-                       serviceUri.DnsSafeHost.EndsWith(".onion", StringComparison.OrdinalIgnoreCase) ||
+                       serviceUri.IsOnion() ||
                        Extensions.IsLocalNetwork(serviceUri.DnsSafeHost);
             if (!isSecure)
             {
@@ -157,7 +158,7 @@ namespace BTCPayServer.Configuration
             result = null;
             var resultTemp = new ExternalConnectionString();
             foreach (var kv in str.Split(';')
-                        .Select(part => part.Split('='))
+                        .Select(part => part.Split('=', 2))
                         .Where(kv => kv.Length == 2))
             {
                 switch (kv[0].ToLowerInvariant())
@@ -186,6 +187,16 @@ namespace BTCPayServer.Configuration
                         }
 
                         resultTemp.CookieFilePath = kv[1];
+                        break;
+                    case "macaroon":
+                        if (kv[1].Length == 0)
+                            break;
+                        if (!HexEncoder.IsWellFormed(kv[1]))
+                        {
+                            error = "Invalid macaroon";
+                            return false;
+                        }
+                        resultTemp.Macaroon = Encoders.Hex.DecodeData(kv[1]);
                         break;
                     case "macaroondirectorypath":
                         resultTemp.MacaroonDirectoryPath = kv[1];

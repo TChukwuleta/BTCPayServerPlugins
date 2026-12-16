@@ -1,16 +1,19 @@
 @model BTCPayServer.Models.InvoicingModels.InvoiceReceiptViewModel
 @using BTCPayServer.Client.Models
 @using BTCPayServer.Services
+@using BTCPayServer.Plugins.Translations
 @inject DisplayFormatter DisplayFormatter
+@inject TranslationsAccessor TranslationsAccessor
 @{
     Layout = null;
-    ViewData["Title"] = $"Receipt from {Model.StoreName}";
+    ViewData.SetTitle(StringLocalizer["Receipt from {0}", Model.StoreName]);
     var isProcessing = Model.Status == InvoiceStatus.Processing;
-    var isFreeInvoice = (Model.Status == InvoiceStatus.New && Model.Amount == 0);
+    var isFreeInvoice = (Model.Status == InvoiceStatus.New && Model.InvoiceAmount == 0);
     var isSettled = Model.Status == InvoiceStatus.Settled;
+    var isRtl = TranslationsAccessor.Current.LanguageMetadata.Rtl is true;
 }
 <!DOCTYPE html>
-<html lang="en">
+<html use-translations>
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -18,10 +21,20 @@
     <meta name="robots" content="noindex">
     <title>@ViewData["Title"]</title>
     @* CSS *@
-    <link href="~/main/bootstrap/bootstrap.css" asp-append-version="true" rel="stylesheet" />
-    <link href="~/main/fonts/OpenSans.css" asp-append-version="true" rel="stylesheet" />
-    <link href="~/main/layout.css" asp-append-version="true" rel="stylesheet" />
-    <link href="~/main/site.css" asp-append-version="true" rel="stylesheet" />
+    @if (isRtl)
+    {
+        <link href="~/main/bootstrap/bootstrap.rtl.css" asp-append-version="true" rel="stylesheet" />
+        <link href="~/main/fonts/OpenSans.css" asp-append-version="true" rel="stylesheet" />
+        <link href="~/main/rtl/layout.rtl.css" asp-append-version="true" rel="stylesheet" />
+        <link href="~/main/rtl/site.rtl.css" asp-append-version="true" rel="stylesheet" />
+    }
+    else
+    {
+        <link href="~/main/bootstrap/bootstrap.css" asp-append-version="true" rel="stylesheet" />
+        <link href="~/main/fonts/OpenSans.css" asp-append-version="true" rel="stylesheet" />
+        <link href="~/main/layout.css" asp-append-version="true" rel="stylesheet" />
+        <link href="~/main/site.css" asp-append-version="true" rel="stylesheet" />
+    }
     <link href="~/main/themes/default.css" asp-append-version="true" rel="stylesheet" />
     <meta name="robots" content="noindex,nofollow">
     @if (isProcessing)
@@ -69,6 +82,7 @@
             margin-bottom: 0px;
         }
     </style>
+    <vc:declare-date-formatter-options></vc:declare-date-formatter-options>
 </head>
 
 <body class="m-0 p-0 bg-white">
@@ -94,7 +108,7 @@
                 <div class="my-2 text-center small">
                     @if (!string.IsNullOrEmpty(Model.OrderId))
                     {
-                        <div>Order ID: @Model.OrderId</div>
+                        <div>@StringLocalizer["Order ID: {0}", Model.OrderId]</div>
                     }
                     @Model.Timestamp.ToBrowserDate()
                 </div>
@@ -130,7 +144,7 @@
                         {
                             @foreach (var value in cartCollection)
                             {
-                                <tr>
+                                <tr class="cart-data">
                                     <td class="val text-end">@value</td>
                                 </tr>
                             }
@@ -139,42 +153,42 @@
                         @if (posData.ItemsTotal != null)
                         {
                             <tr class="sums-data">
-                                <td class="key text-secondary">Items total</td>
+                                <td class="key text-secondary" text-translate="true">Items total</td>
                                 <td class="val text-end">@posData.ItemsTotal</td>
                             </tr>
                         }
                         @if (posData.Discount != null)
                         {
                             <tr class="sums-data">
-                                <td class="key text-secondary">Discount</td>
+                                <td class="key text-secondary" text-translate="true">Discount</td>
                                 <td class="val text-end">@posData.Discount</td>
                             </tr>
                         }
                         @if (posData.Subtotal != null)
                         {
                             <tr class="sums-data">
-                                <td class="key text-secondary">Subtotal</td>
+                                <td class="key text-secondary" text-translate="true">Subtotal</td>
                                 <td class="val text-end">@posData.Subtotal</td>
                             </tr>
                         }
                         @if (posData.Tax != null)
                         {
                             <tr class="sums-data">
-                                <td class="key text-secondary">Tax</td>
+                                <td class="key text-secondary" text-translate="true">Tax</td>
                                 <td class="val text-end">@posData.Tax</td>
                             </tr>
                         }
                         @if (posData.Tip != null)
                         {
                             <tr class="sums-data">
-                                <td class="key text-secondary">Tip</td>
+                                <td class="key text-secondary" text-translate="true">Tip</td>
                                 <td class="val text-end">@posData.Tip</td>
                             </tr>
                         }
 						@if (posData.TaxOnTip != null)
 						{
 							<tr class="sums-data">
-								<td class="key text-secondary">Tax on tip</td>
+								<td class="key text-secondary" text-translate="true">Tax on tip</td>
 								<td class="val text-end">@posData.TaxOnTip</td>
 							</tr>
 						}
@@ -184,7 +198,7 @@
                                 <td colspan="2"><hr class="w-100 my-0"/></td>
                             </tr>
                             <tr class="sums-data">
-                                <td class="key text-secondary">Total</td>
+                                <td class="key text-secondary" text-translate="true">Total</td>
                                 <td class="val text-end fw-semibold">@posData.Total</td>
                             </tr>
                         }
@@ -192,8 +206,15 @@
                     else
                     {
                         <tr class="sums-data">
-                            <td class="key text-nowrap text-secondary">Total</td>
-                            <td class="val text-end fw-semibold">@DisplayFormatter.Currency(Model.Amount, Model.Currency, DisplayFormatter.CurrencyFormat.Symbol)</td>
+                            <td class="key text-nowrap text-secondary" text-translate="true">Total</td>
+                            <td class="val text-end fw-semibold">@DisplayFormatter.Currency(Model.InvoiceAmount, Model.Currency, DisplayFormatter.CurrencyFormat.Symbol)</td>
+                        </tr>
+                    }
+                    @if (Model.IsOverpaid)
+                    {
+                        <tr class="invoice-summary__amount-paid">
+                            <td class="key text-nowrap text-secondary" text-translate="true">Amount paid</td>
+                            <td class="val text-end fw-semibold">@DisplayFormatter.Currency(Model.PaidAmount, Model.Currency, DisplayFormatter.CurrencyFormat.Symbol)</td>
                         </tr>
                     }
                     @if (Model.Payments?.Any() is true)
@@ -207,28 +228,28 @@
                             @if (Model.Payments.Count > 1)
                             {
                                 <tr>
-                                    <td colspan="2" class="text-nowrap text-secondary">Payment @(i + 1)</td>
+                                    <td colspan="2" class="text-nowrap text-secondary">@StringLocalizer["Payment {0}", i + 1]</td>
                                 </tr>
                                 <tr class="payment-data">
-                                    <td class="text-nowrap">Received</td>
+                                    <td class="text-nowrap" text-translate="true">Received</td>
                                     <td>@payment.ReceivedDate.ToBrowserDate()</td>
                                 </tr>
                             }
                             <tr class="payment-data">
-                                <td class="text-nowrap text-secondary">@(Model.Payments.Count == 1 ? "Paid" : "")</td>
+                                <td class="text-nowrap text-secondary">@(Model.Payments.Count == 1 ? StringLocalizer["Paid"].Value : "")</td>
                                 <td class="text-end">@payment.AmountFormatted</td>
                             </tr>
                             <tr class="payment-data">
                                 <td colspan="2" class="text-end">@payment.PaidFormatted</td>
                             </tr>
                             <tr class="payment-data">
-                                <td class="text-nowrap text-secondary">Rate</td>
+                                <td class="text-nowrap text-secondary" text-translate="true">Rate</td>
                                 <td class="text-end">@payment.RateFormatted</td>
                             </tr>
                             @if (!string.IsNullOrEmpty(payment.Destination))
                             {
                                 <tr class="payment-data">
-                                    <td class="text-nowrap text-secondary">Destination</td>
+                                    <td class="text-nowrap text-secondary" text-translate="true">Destination</td>
                                     <td class="text-break">
                                         @if (payment.Destination.Length > 69)
                                         {
@@ -248,7 +269,7 @@
                             @if (!string.IsNullOrEmpty(payment.PaymentProof))
                             {
                                 <tr class="payment-data">
-                                    <td class="text-nowrap text-secondary">Pay Proof</td>
+                                    <td class="text-nowrap text-secondary" text-translate="true">Pay Proof</td>
                                     <td class="text-break">@payment.PaymentProof</td>
                                 </tr>
                             }
