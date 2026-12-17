@@ -1,10 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Events;
 using BTCPayServer.HostedServices;
 using BTCPayServer.Lightning;
 using BTCPayServer.Logging;
@@ -14,8 +17,9 @@ using BTCPayServer.Plugins.ServerAlert.Data;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Stores;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
+using Newtonsoft.Json;
 
 namespace BTCPayServer.Plugins.ServerAlert.Services;
 
@@ -23,19 +27,24 @@ namespace BTCPayServer.Plugins.ServerAlert.Services;
 public class HealthMonitorService(
     EventAggregator eventAggregator,
     IServiceScopeFactory scopeFactory,
-    BTCPayNetworkProvider networkProvider,
     ExplorerClientProvider explorerClientProvider,
     PaymentMethodHandlerDictionary paymentHandlers,
-    LightningClientFactoryService lightningClientFactory,
     Logs logs) : EventHostedServiceBase(eventAggregator, logs), IPeriodicTask
 {
-    private readonly Dictionary<string, bool> _alertFired = new();
-    private readonly Dictionary<string, List<string>> _channelCache = new();
+    public const int MaxLogEntries = 100;
+    private const string StateKey = "ServerAlertMonitorState";
+
+    private MonitorState _state;
+    private record AlertTarget(EmailScope EmailScope, string CustomEmails, List<string> BellUserIds);
 
     protected override void SubscribeToEvents()
     {
         Subscribe<StoreCheckEvent>();
         Subscribe<ServerCheckEvent>();
+        Subscribe<PaymentConfigCheckEvent>();
+        Subscribe<StoreEvent.Created>();
+        Subscribe<StoreEvent.Updated>();
+        Subscribe<WalletChangedEvent>();
     }
 
     public async Task Do(CancellationToken cancellationToken)
@@ -44,9 +53,16 @@ public class HealthMonitorService(
         {
             var serverSettings = await settingsRepo.GetSettingAsync<ServerMonitorSettings>() ?? new();
             if (serverSettings.Enabled)
-                PushEvent(new ServerCheckEvent { Settings = serverSettings });
+                PushEvent(new ServerCheckEvent());
 
             var stores = await storeRepo.GetStores();
+            // Catch changes the events missed (restarts, direct database edits).
+            if (serverSettings.MonitorPaymentConfigChanges)
+            {
+                foreach (var store in stores)
+                    PushEvent(new PaymentConfigCheckEvent { StoreId = store.Id });
+            }
+
             foreach (var store in stores)
             {
                 var key = $"StoreMonitor_{store.Id}";
@@ -63,13 +79,31 @@ public class HealthMonitorService(
         {
             switch (evt)
             {
-                case ServerCheckEvent s:
-                    if (s.Settings.MonitorBitcoinNode)
-                        await RunServerCheck("server:bitcoin", "Bitcoin Node / NBXplorer", CheckBitcoinNode, s.Settings, alertService, settingsRepo);
+                case ServerCheckEvent:
+                    // Read fresh settings: the admin may have changed them since the check was queued.
+                    var serverSettings = await settingsRepo.GetSettingAsync<ServerMonitorSettings>() ?? new();
+                    if (serverSettings.Enabled && serverSettings.MonitorBitcoinNode)
+                        await RunServerCheck("server:bitcoin", "Bitcoin Node / NBXplorer", CheckBitcoinNode, serverSettings, alertService, settingsRepo);
                     break;
 
                 case StoreCheckEvent e:
                     await RunStoreChecks(e.Store, e.Settings, settingsRepo, storeRepo, alertService, pullPaymentService);
+                    break;
+
+                case StoreEvent.Created created:
+                    await CheckPaymentConfigChanges(created.StoreId, storeRepo, settingsRepo, alertService);
+                    break;
+
+                case StoreEvent.Updated updated:
+                    await CheckPaymentConfigChanges(updated.StoreId, storeRepo, settingsRepo, alertService);
+                    break;
+
+                case WalletChangedEvent walletChanged when walletChanged.WalletId?.StoreId is not null:
+                    await CheckPaymentConfigChanges(walletChanged.WalletId.StoreId, storeRepo, settingsRepo, alertService);
+                    break;
+
+                case PaymentConfigCheckEvent check:
+                    await CheckPaymentConfigChanges(check.StoreId, storeRepo, settingsRepo, alertService);
                     break;
             }
         });
@@ -81,28 +115,32 @@ public class HealthMonitorService(
     {
         var (status, message) = await fn();
 
-        settings.RecentAlerts ??= new();
-        settings.RecentAlerts.Insert(0, new MonitorAlertLog
+        // Only log when the status changes, so real alerts don't get pushed out by hourly "Healthy" rows.
+        var state = await GetState(settingsRepository);
+        var statusChanged = !state.LastServerStatus.TryGetValue(key, out var lastStatus) || lastStatus != status;
+        if (statusChanged)
         {
-            CheckName = name,
-            Message = message,
-            Status = status,
-            FiredAt = DateTimeOffset.UtcNow
-        });
-        if (settings.RecentAlerts.Count > 50)
-            settings.RecentAlerts = settings.RecentAlerts.Take(50).ToList();
+            state.LastServerStatus[key] = status;
+            await SaveState(settingsRepository);
+            await AppendLog(settingsRepository, new MonitorAlertLog
+            {
+                CheckName = name,
+                Message = message,
+                Status = status,
+                FiredAt = DateTimeOffset.UtcNow
+            });
+        }
 
-        await settingsRepository.UpdateSetting(settings);
         await HandleResult(
             key: key,
             title: $"[Server Alert] {name} issue detected",
             recoveryTitle: $"[Server Recovered] {name} is back to normal",
             message: message,
             status: status,
-            emailScope: settings.Delivery == AlertDelivery.BellOnly ? EmailScope.None : EmailScope.AdminsOnly,
-            customEmails: null,
-            settingsRepository: settingsRepository,
-            serverAlertService: serverAlertService);
+            delivery: settings.Delivery,
+            target: await GetAdminTarget(),
+            serverAlertService: serverAlertService,
+            settingsRepository: settingsRepository);
     }
 
     private async Task<(MonitorStatus, string)> CheckBitcoinNode()
@@ -111,7 +149,7 @@ public class HealthMonitorService(
         {
             var client = explorerClientProvider.GetExplorerClient("BTC");
             if (client is null)
-                return (MonitorStatus.Critical, "Cannot reach Bitcoin node — explorer client unavailable.");
+                return (MonitorStatus.Critical, "Cannot reach Bitcoin node: explorer client unavailable.");
 
             var status = await client.GetStatusAsync();
             if (status is null)
@@ -128,14 +166,11 @@ public class HealthMonitorService(
         }
     }
 
-    /*private Task<(MonitorStatus, string)> CheckBitcoinNode()
-    {
-        return Task.FromResult((MonitorStatus.Critical, "Test alert — simulated failure"));
-    }*/
-
     private async Task RunStoreChecks(BTCPayServer.Data.StoreData store, StoreMonitorSettings settings,
         SettingsRepository settingsRepository, StoreRepository storeRepository, ServerAlertService serverAlertService, PullPaymentHostedService pullPaymentService)
     {
+        var target = await GetStoreOwnerTarget(store.Id, storeRepository);
+
         if (settings.AlertOnUnprocessedPayout)
         {
             var key = $"store:{store.Id}:payout";
@@ -158,8 +193,8 @@ public class HealthMonitorService(
                       $"{settings.UnprocessedPayoutThresholdHours} hours. Log in to process or cancel them."
                     : string.Empty,
                 status: isStale ? MonitorStatus.Warning : MonitorStatus.Healthy,
-                emailScope: settings.Delivery == AlertDelivery.BellOnly ? EmailScope.None : EmailScope.CustomEmails,
-                customEmails: await GetOwnerEmails(store.Id, storeRepository),
+                delivery: settings.Delivery,
+                target: target,
                 serverAlertService: serverAlertService,
                 settingsRepository: settingsRepository);
         }
@@ -170,16 +205,18 @@ public class HealthMonitorService(
             {
                 var paymentMethodId = PaymentMethodId.Parse("BTC-LN");
                 var config = store.GetPaymentMethodConfig<LightningPaymentMethodConfig>(paymentMethodId, paymentHandlers, onlyEnabled: true);
-                if (config is null || string.IsNullOrEmpty(config.ConnectionString)) return;
+                if (config is null) return;
 
-                var network = networkProvider.GetNetwork<BTCPayNetwork>("BTC");
-                var client = lightningClientFactory.Create(config.ConnectionString, network);
+                // The handler also builds clients for stores using the server's internal node.
+                var client = paymentHandlers.GetLightningHandler("BTC").CreateLightningClient(config);
                 if (client is null) return;
+
+                // Channels and liquidity of the internal node belong to the server, not to this store.
+                var usesInternalNode = string.IsNullOrEmpty(config.ConnectionString) && !string.IsNullOrEmpty(config.InternalNodeRef);
 
                 LightningNodeInformation info = null;
                 var offlineKey = $"store:{store.Id}:lightning:offline";
                 var inboundKey = $"store:{store.Id}:lightning:inbound";
-                var channelKey = $"store:{store.Id}:lightning:channel";
 
                 try { info = await client.GetInfo(); }
                 catch (Exception ex)
@@ -192,8 +229,8 @@ public class HealthMonitorService(
                             recoveryTitle: $"Store '{store.StoreName}': Lightning node recovered",
                             message: $"Could not connect to Lightning node: {ex.Message}",
                             status: MonitorStatus.Critical,
-                            emailScope: settings.Delivery == AlertDelivery.BellOnly ? EmailScope.None : EmailScope.CustomEmails,
-                            customEmails: await GetOwnerEmails(store.Id, storeRepository),
+                            delivery: settings.Delivery,
+                            target: target,
                             serverAlertService: serverAlertService,
                             settingsRepository: settingsRepository);
                     }
@@ -206,17 +243,20 @@ public class HealthMonitorService(
 
                     await HandleResult(
                         key: offlineKey,
-                        title: isOffline ? $"Store '{store.StoreName}': Lightning node not responding" : $"Store '{store.StoreName}': Lightning node recovered",
+                        title: $"Store '{store.StoreName}': Lightning node not responding",
                         recoveryTitle: $"Store '{store.StoreName}': Lightning node recovered",
                         message: isOffline ? "The Lightning node returned no information. It may be starting up or offline." : string.Empty,
                         status: isOffline ? MonitorStatus.Critical : MonitorStatus.Healthy,
-                        emailScope: settings.Delivery == AlertDelivery.BellOnly ? EmailScope.None : EmailScope.CustomEmails,
-                        customEmails: await GetOwnerEmails(store.Id, storeRepository),
+                        delivery: settings.Delivery,
+                        target: target,
                         serverAlertService: serverAlertService,
                         settingsRepository: settingsRepository);
 
                     if (isOffline) return;
                 }
+
+                if (usesInternalNode) return;
+
                 var channels = await client.ListChannels();
                 if (channels is null) return;
 
@@ -230,43 +270,46 @@ public class HealthMonitorService(
                         var inboundPercent = (int)((totalInbound * 100) / totalCapacity);
                         var isLow = inboundPercent <= settings.LowLightningInboundThresholdPercent;
                         await HandleResult(
-                        key: inboundKey,
-                        title: $"Store '{store.StoreName}': Low Lightning inbound liquidity",
-                        recoveryTitle: $"Store '{store.StoreName}': Lightning inbound liquidity restored",
-                        message: isLow
-                            ? $"Only {inboundPercent}% inbound capacity remaining. Incoming Lightning payments may start failing. Consider rebalancing or opening new channels."
-                            : string.Empty,
-                        status: isLow ? MonitorStatus.Warning : MonitorStatus.Healthy,
-                        emailScope: settings.Delivery == AlertDelivery.BellOnly ? EmailScope.None : EmailScope.CustomEmails,
-                        customEmails: await GetOwnerEmails(store.Id, storeRepository),
-                        serverAlertService: serverAlertService,
-                        settingsRepository: settingsRepository);
+                            key: inboundKey,
+                            title: $"Store '{store.StoreName}': Low Lightning inbound liquidity",
+                            recoveryTitle: $"Store '{store.StoreName}': Lightning inbound liquidity restored",
+                            message: isLow
+                                ? $"Only {inboundPercent}% inbound capacity remaining. Incoming Lightning payments may start failing. Consider rebalancing or opening new channels."
+                                : string.Empty,
+                            status: isLow ? MonitorStatus.Warning : MonitorStatus.Healthy,
+                            delivery: settings.Delivery,
+                            target: target,
+                            serverAlertService: serverAlertService,
+                            settingsRepository: settingsRepository);
                     }
                 }
 
                 if (settings.AlertOnChannelClose)
                 {
                     var currentChannelPoints = channels.Select(c => c.ChannelPoint?.ToString()).Where(cp => cp is not null).ToList();
-                    var hadPreviousSnapshot = _channelCache.TryGetValue(store.Id, out var previousChannelPoints);
-                    if (hadPreviousSnapshot && previousChannelPoints.Any())
+                    var state = await GetState(settingsRepository);
+                    var hadPreviousSnapshot = state.ChannelPoints.TryGetValue(store.Id, out var previousChannelPoints);
+
+                    state.ChannelPoints[store.Id] = currentChannelPoints;
+                    await SaveState(settingsRepository);
+
+                    if (hadPreviousSnapshot && previousChannelPoints is { Count: > 0 })
                     {
                         var disappeared = previousChannelPoints.Except(currentChannelPoints).ToList();
                         if (disappeared.Any())
                         {
-                            var closureKey = $"{channelKey}:{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
-                            await HandleResult(
-                                key: closureKey,
+                            // A closed channel is a one-off event with nothing to "recover", so it is sent directly.
+                            await SendMonitorAlert(
                                 title: $"Store '{store.StoreName}': {disappeared.Count} Lightning channel(s) closed",
-                                recoveryTitle: string.Empty,
                                 message: $"{disappeared.Count} channel(s) that existed at the last check are no longer present. This may indicate a force close. Review your Lightning node for details.",
-                                status: MonitorStatus.Warning,
-                                emailScope: settings.Delivery == AlertDelivery.BellOnly ? EmailScope.None : EmailScope.CustomEmails,
-                                customEmails: await GetOwnerEmails(store.Id, storeRepository),
+                                severity: AnnouncementSeverity.Warning,
+                                level: MonitorStatus.Warning,
+                                delivery: settings.Delivery,
+                                target: target,
                                 serverAlertService: serverAlertService,
                                 settingsRepository: settingsRepository);
                         }
                     }
-                    _channelCache[store.Id] = currentChannelPoints;
                 }
             }
             catch (Exception ex)
@@ -277,62 +320,250 @@ public class HealthMonitorService(
                     recoveryTitle: $"Store '{store.StoreName}': Lightning check recovered",
                     message: $"An error occurred while checking Lightning: {ex.Message}",
                     status: MonitorStatus.Warning,
-                    emailScope: settings.Delivery == AlertDelivery.BellOnly ? EmailScope.None : EmailScope.CustomEmails,
-                    customEmails: await GetOwnerEmails(store.Id, storeRepository),
+                    delivery: settings.Delivery,
+                    target: target,
                     serverAlertService: serverAlertService,
                     settingsRepository: settingsRepository);
             }
         }
     }
 
-    private async Task HandleResult(string key, string title, string recoveryTitle, string message, MonitorStatus status, EmailScope emailScope, string customEmails,
-        ServerAlertService serverAlertService, SettingsRepository settingsRepository)
+    private async Task CheckPaymentConfigChanges(string storeId, StoreRepository storeRepository,
+        SettingsRepository settingsRepository, ServerAlertService serverAlertService)
     {
-        var isUnhealthy = status == MonitorStatus.Critical;
-        var alreadyFired = _alertFired.TryGetValue(key, out var prev) && prev;
-        if (isUnhealthy && !alreadyFired)
+        var serverSettings = await settingsRepository.GetSettingAsync<ServerMonitorSettings>() ?? new();
+        if (!serverSettings.MonitorPaymentConfigChanges)
+            return;
+
+        var store = await storeRepository.FindStore(storeId);
+        if (store is null)
+            return;
+
+        var current = FingerprintPaymentConfigs(store);
+        var key = $"PaymentConfigSnapshot_{store.Id}";
+        var previous = await settingsRepository.GetSettingAsync<PaymentConfigSnapshot>(key);
+
+        // First time we see this store: record a baseline, nothing to compare against yet.
+        if (previous is null)
         {
-            _alertFired[key] = true;
-            await SendAlert(
+            await settingsRepository.UpdateSetting(new PaymentConfigSnapshot { Fingerprints = current }, key);
+            return;
+        }
+
+        var previousFingerprints = previous.Fingerprints ?? new();
+        var changes = new List<string>();
+        foreach (var id in current.Keys.Union(previousFingerprints.Keys).OrderBy(k => k))
+        {
+            var had = previousFingerprints.TryGetValue(id, out var before);
+            var has = current.TryGetValue(id, out var after);
+            if (had && has && before != after)
+                changes.Add($"{DescribePaymentMethod(id)} changed");
+            else if (!had && has)
+                changes.Add($"{DescribePaymentMethod(id)} added");
+            else if (had && !has)
+                changes.Add($"{DescribePaymentMethod(id)} removed");
+        }
+        if (changes.Count == 0)
+            return;
+
+        var message =
+            $"The payment settings of store '{store.StoreName}' were changed at {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC:\n" +
+            string.Join("\n", changes.Select(c => $"- {c}")) + "\n\n" +
+            "If you or another owner of this store did not make this change, payments may now be going to someone else's wallet. " +
+            "Disable the affected payment methods, then review the store's users and API keys.";
+
+        // Owners always; admins only when the server opted in.
+        var target = await GetStoreOwnerTarget(store.Id, storeRepository);
+        if (serverSettings.NotifyAdminsOfPaymentConfigChanges)
+        {
+            var admins = await GetAdmins();
+            target = new AlertTarget(
+                EmailScope.CustomEmails,
+                string.Join(",", target.CustomEmails.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                    .Concat(admins.Select(a => a.Email).Where(e => !string.IsNullOrEmpty(e)))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)),
+                target.BellUserIds.Concat(admins.Select(a => a.Id)).Distinct().ToList());
+        }
+
+        // Send before saving the new snapshot, so a failed send is retried on the next check.
+        // Security alerts always go by bell and email, whatever the delivery setting:
+        // whoever made the change can simply dismiss a bell notification.
+        await SendMonitorAlert(
+            title: $"Store '{store.StoreName}': payment settings changed",
+            message: message,
+            severity: AnnouncementSeverity.Critical,
+            level: MonitorStatus.Critical,
+            delivery: AlertDelivery.BothBellAndEmail,
+            target: target,
+            serverAlertService: serverAlertService,
+            settingsRepository: settingsRepository);
+
+        await AppendLog(settingsRepository, new MonitorAlertLog
+        {
+            CheckName = $"Payment settings: {store.StoreName}",
+            Message = string.Join(", ", changes),
+            Status = MonitorStatus.Critical,
+            FiredAt = DateTimeOffset.UtcNow
+        });
+
+        await settingsRepository.UpdateSetting(new PaymentConfigSnapshot { Fingerprints = current }, key);
+    }
+
+    // Only the part that decides where money goes is fingerprinted, so unrelated tweaks
+    // (labels, confirmation settings) don't trigger alerts.
+    private Dictionary<string, string> FingerprintPaymentConfigs(BTCPayServer.Data.StoreData store)
+    {
+        var result = new Dictionary<string, string>();
+        foreach (var (paymentMethodId, raw) in store.GetPaymentMethodConfigs())
+        {
+            object parsed = null;
+            if (paymentHandlers.TryGetValue(paymentMethodId, out var handler))
+            {
+                try { parsed = handler.ParsePaymentMethodConfig(raw); }
+                catch (Exception) { }
+            }
+
+            var material = parsed switch
+            {
+                DerivationSchemeSettings onChain => onChain.AccountDerivation?.ToString(),
+                LightningPaymentMethodConfig ln => ln.ConnectionString ?? $"internal:{ln.InternalNodeRef}",
+                _ => null
+            } ?? raw.ToString(Formatting.None);
+
+            result[paymentMethodId.ToString()] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material)));
+        }
+        return result;
+    }
+
+    private static string DescribePaymentMethod(string paymentMethodId)
+    {
+        if (paymentMethodId.EndsWith("-CHAIN", StringComparison.OrdinalIgnoreCase))
+            return $"{paymentMethodId} (on-chain wallet)";
+        if (paymentMethodId.EndsWith("-LN", StringComparison.OrdinalIgnoreCase))
+            return $"{paymentMethodId} (Lightning connection)";
+        return paymentMethodId;
+    }
+
+    // Sends an alert once when a check goes bad (again if it gets worse), and a recovery
+    // message once it is healthy. State is saved so a restart doesn't repeat or lose alerts.
+    private async Task HandleResult(string key, string title, string recoveryTitle, string message, MonitorStatus status,
+        AlertDelivery delivery, AlertTarget target, ServerAlertService serverAlertService, SettingsRepository settingsRepository)
+    {
+        var state = await GetState(settingsRepository);
+        var hadFired = state.FiredAlerts.TryGetValue(key, out var firedLevel);
+
+        if (status != MonitorStatus.Healthy)
+        {
+            if (hadFired && firedLevel >= status)
+                return;
+
+            state.FiredAlerts[key] = status;
+            await SaveState(settingsRepository);
+            await SendMonitorAlert(
                 title: title,
                 message: message,
                 severity: status == MonitorStatus.Critical ? AnnouncementSeverity.Critical : AnnouncementSeverity.Warning,
-                emailScope: emailScope,
-                customEmails: customEmails, serverAlertService, settingsRepository);
+                level: status,
+                delivery: delivery,
+                target: target,
+                serverAlertService: serverAlertService,
+                settingsRepository: settingsRepository);
         }
-        else if (!isUnhealthy && alreadyFired)
+        else if (hadFired)
         {
-            _alertFired[key] = false;
-            await SendAlert(
+            state.FiredAlerts.Remove(key);
+            await SaveState(settingsRepository);
+            // The recovery goes out the same way the original alert did.
+            await SendMonitorAlert(
                 title: recoveryTitle,
                 message: $"{title} has been resolved.",
                 severity: AnnouncementSeverity.Info,
-                emailScope: emailScope,
-                customEmails: customEmails, serverAlertService, settingsRepository);
+                level: firedLevel,
+                delivery: delivery,
+                target: target,
+                serverAlertService: serverAlertService,
+                settingsRepository: settingsRepository);
         }
     }
 
-    private async Task<string> GetOwnerEmails(string storeId, StoreRepository storeRepository)
+    // Warnings are bell only. Critical alerts follow the delivery setting.
+    private async Task SendMonitorAlert(string title, string message, AnnouncementSeverity severity, MonitorStatus level,
+        AlertDelivery delivery, AlertTarget target, ServerAlertService serverAlertService, SettingsRepository settingsRepository)
     {
-        var owners = await storeRepository.GetStoreUsers(storeId, filterRoles: new[] { StoreRoleId.Owner });
-        return string.Join(",", owners.Where(o => !string.IsNullOrEmpty(o.Email)).Select(o => o.Email));
-    }
+        var sendBell = level != MonitorStatus.Critical || delivery != AlertDelivery.EmailOnly;
+        var sendEmail = level == MonitorStatus.Critical && delivery != AlertDelivery.BellOnly;
 
-    private async Task SendAlert(string title, string message, AnnouncementSeverity severity, EmailScope emailScope, string customEmails, 
-        ServerAlertService serverAlertService, SettingsRepository settingsRepository)
-    {
+        // Never fall back to a wider audience: no recipients means no bell.
+        if (target.BellUserIds.Count == 0)
+            sendBell = false;
+        if (!sendBell && !sendEmail)
+            return;
+
         var s = await settingsRepository.GetSettingAsync<ServerSettings>();
         var serverName = string.IsNullOrWhiteSpace(s?.ServerName) ? "BTCPay Server" : s.ServerName;
-        await serverAlertService.CreateAndSendAnnouncement(new AlertSettings
+        await serverAlertService.SendWithoutSaving(new AlertSettings
         {
             Id = Guid.NewGuid().ToString(),
             Title = title,
             Message = message,
             Severity = severity,
-            EmailScope = emailScope,
-            CustomEmailAddresses = customEmails,
+            SendBell = sendBell,
+            BellUserIds = string.Join(",", target.BellUserIds),
+            EmailScope = sendEmail ? target.EmailScope : EmailScope.None,
+            CustomEmailAddresses = target.CustomEmails,
             CreatedAt = DateTimeOffset.UtcNow
         }, serverName);
+    }
+
+    private async Task<AlertTarget> GetStoreOwnerTarget(string storeId, StoreRepository storeRepository)
+    {
+        var owners = await storeRepository.GetStoreUsers(storeId, filterRoles: new[] { StoreRoleId.Owner });
+        return new AlertTarget(
+            EmailScope.CustomEmails,
+            string.Join(",", owners.Where(o => !string.IsNullOrEmpty(o.Email)).Select(o => o.Email)),
+            owners.Select(o => o.Id).Distinct().ToList());
+    }
+
+    private async Task<AlertTarget> GetAdminTarget()
+    {
+        var admins = await GetAdmins();
+        return new AlertTarget(EmailScope.AdminsOnly, null, admins.Select(a => a.Id).ToList());
+    }
+
+    private async Task<IList<ApplicationUser>> GetAdmins()
+    {
+        using var scope = scopeFactory.CreateScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        return await userManager.GetUsersInRoleAsync(Roles.ServerAdmin);
+    }
+
+    // Reads fresh settings before writing, so a log entry never overwrites settings the admin just saved.
+    private static async Task AppendLog(SettingsRepository settingsRepository, MonitorAlertLog entry)
+    {
+        var settings = await settingsRepository.GetSettingAsync<ServerMonitorSettings>() ?? new();
+        settings.RecentAlerts ??= new();
+        settings.RecentAlerts.Insert(0, entry);
+        if (settings.RecentAlerts.Count > MaxLogEntries)
+            settings.RecentAlerts = settings.RecentAlerts.Take(MaxLogEntries).ToList();
+        await settingsRepository.UpdateSetting(settings);
+    }
+
+    private async Task<MonitorState> GetState(SettingsRepository settingsRepository)
+    {
+        if (_state is null)
+        {
+            _state = await settingsRepository.GetSettingAsync<MonitorState>(StateKey) ?? new();
+            _state.FiredAlerts ??= new();
+            _state.LastServerStatus ??= new();
+            _state.ChannelPoints ??= new();
+        }
+        return _state;
+    }
+
+    private async Task SaveState(SettingsRepository settingsRepository)
+    {
+        if (_state is not null)
+            await settingsRepository.UpdateSetting(_state, StateKey);
     }
 
     private async Task WithScope(Func<ServerAlertService, StoreRepository, SettingsRepository, PullPaymentHostedService, Task> action)
@@ -347,7 +578,11 @@ public class HealthMonitorService(
 
     public class ServerCheckEvent
     {
-        public ServerMonitorSettings Settings { get; set; }
+    }
+
+    public class PaymentConfigCheckEvent
+    {
+        public string StoreId { get; set; }
     }
 
     public class StoreCheckEvent

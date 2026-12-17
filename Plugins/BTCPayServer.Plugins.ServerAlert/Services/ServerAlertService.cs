@@ -104,13 +104,26 @@ public class ServerAlertService(StoreRepository storeRepository,
         return await SendAlerts(serverAlert, existingAlert, serverName);
     }
 
+    public async Task<PublishResult> SendWithoutSaving(AlertSettings entity, string serverName)
+    {
+        entity.CreatedAt = DateTimeOffset.UtcNow;
+        return await Dispatch(entity, serverName);
+    }
+
     private async Task<PublishResult> SendAlerts(ServerAlertSettings serverAlert, AlertSettings entity, string serverName)
+    {
+        var result = await Dispatch(entity, serverName);
+        await settingsRepository.UpdateSetting(serverAlert);
+        return result;
+    }
+
+    private async Task<PublishResult> Dispatch(AlertSettings entity, string serverName)
     {
         var result = new PublishResult { Found = true, EmailScopeWasSet = entity.EmailScope != EmailScope.None };
         entity.IsPublished = true;
         entity.UpdatedAt = DateTimeOffset.UtcNow;
 
-        if (!entity.BellNotificationsSent)
+        if (entity.SendBell && !entity.BellNotificationsSent)
         {
             result.BellCount = await DispatchBellNotifications(entity);
             entity.BellNotificationsSent = true;
@@ -122,7 +135,6 @@ public class ServerAlertService(StoreRepository storeRepository,
             entity.EmailsSent = true;
             entity.EmailsSentCount = result.EmailCount;
         }
-        await settingsRepository.UpdateSetting(serverAlert);
         return result;
     }
 
@@ -145,6 +157,10 @@ public class ServerAlertService(StoreRepository storeRepository,
 
     private async Task<List<string>> GetScopedUserIds(AlertSettings entity)
     {
+
+        var bellUserIds = entity.GetBellUserIds();
+        if (bellUserIds.Count > 0) return bellUserIds;
+
         return entity.EmailScope switch
         {
             EmailScope.AllUsers => await userManager.Users.Select(u => u.Id).ToListAsync(),
@@ -234,6 +250,7 @@ public class ServerAlertService(StoreRepository storeRepository,
     public async Task<bool> IsEmailSettingsConfigured()
     {
         var emailSender = await emailSenderFactory.GetEmailSender();
+        if (emailSender is null) return false;
         return (await emailSender.GetEmailSettings() ?? new EmailSettings()).IsComplete();
     }
 

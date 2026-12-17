@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Client;
+using BTCPayServer.Plugins.ServerAlert.Data;
 using BTCPayServer.Plugins.ServerAlert.Services;
 using BTCPayServer.Plugins.ServerAlert.ViewModels;
 using BTCPayServer.Services.Stores;
@@ -118,9 +119,10 @@ public class UIServerAlertController(StoreRepository storeRepository,
     {
         var msg = $"{r.BellCount} bell notification(s) sent.";
         if (r.EmailCount > 0)
-            msg += $" {r.EmailCount} email(s) dispatched.";
+            msg += $" {r.EmailCount} email(s) queued for sending.";
         else if (r.EmailScopeWasSet)
-            msg += " No emails sent — SMTP not configured or no recipients matched.";
+            msg += " No emails sent. SMTP is not configured or no recipients matched.";
+
         return msg;
     }
 
@@ -138,7 +140,22 @@ public class UIServerAlertController(StoreRepository storeRepository,
         if (!ModelState.IsValid)
             return View(model);
 
-        await serverAlertService.SaveServerMonitorSettings(model.ToSettings());
+        var existing = await serverAlertService.GetServerMonitorSettings();
+        var settings = model.ToSettings();
+        settings.RecentAlerts = existing.RecentAlerts ?? new();
+        await serverAlertService.SaveServerMonitorSettings(settings);
+        if (existing.MonitorPaymentConfigChanges && !settings.MonitorPaymentConfigChanges)
+        {
+            await serverAlertService.CreateAndSendAnnouncement(new AlertSettings
+            {
+                Id = System.Guid.NewGuid().ToString(),
+                Title = "Payment settings change alerts were turned off",
+                Message = $"{User.Identity?.Name ?? "An admin"} turned off alerts for store payment settings changes. " +
+                          "If this wasn't you or another admin, review the server's users and admins immediately.",
+                Severity = AnnouncementSeverity.Critical,
+                EmailScope = EmailScope.AdminsOnly
+            }, GetServerName());
+        }
         TempData[WellKnownTempData.SuccessMessage] = "Health monitor settings saved.";
         return RedirectToAction(nameof(ServerMonitorSettings));
     }

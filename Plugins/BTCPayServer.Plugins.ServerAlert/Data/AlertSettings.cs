@@ -20,12 +20,17 @@ public class AlertSettings
     public EmailScope EmailScope { get; set; } = EmailScope.None;
     public string? SelectedStoreIds { get; set; } 
     public string? CustomEmailAddresses { get; set; }
+    public string? BellUserIds { get; set; }
+    public bool SendBell { get; set; } = true;
     public bool EmailsSent { get; set; }
     public int EmailsSentCount { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? UpdatedAt { get; set; }
     public List<string> GetSelectedStoreIds() =>
         string.IsNullOrWhiteSpace(SelectedStoreIds) ? new() : new(SelectedStoreIds.Split(',',  StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+
+    public List<string> GetBellUserIds() =>
+        string.IsNullOrWhiteSpace(BellUserIds) ? new() : new(BellUserIds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
 
     public List<string> GetCustomEmails() =>
         string.IsNullOrWhiteSpace(CustomEmailAddresses) ? new() : new(CustomEmailAddresses.Split(new[] { '\n', '\r', ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
