@@ -50,7 +50,7 @@ public class UIServerAlertController(StoreRepository storeRepository,
             return View("CreateEdit", model);
         }
         var result = await serverAlertService.CreateAndSendAnnouncement(model.ToEntity(), GetServerName());
-        TempData[WellKnownTempData.SuccessMessage] = BuildSendMessage(result);
+        SetSendResultMessage(result);
         return RedirectToAction(nameof(Index));
     }
 
@@ -124,6 +124,13 @@ public class UIServerAlertController(StoreRepository storeRepository,
             msg += " No emails sent. SMTP is not configured or no recipients matched.";
 
         return msg;
+    }
+
+    private void SetSendResultMessage(PublishResult result)
+    {
+        var emailFailed = result.EmailScopeWasSet && result.EmailCount == 0;
+        var key = emailFailed ? WellKnownTempData.ErrorMessage : WellKnownTempData.SuccessMessage;
+        TempData[key] = BuildSendMessage(result);
     }
 
     [HttpGet("monitor")]

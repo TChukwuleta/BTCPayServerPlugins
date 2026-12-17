@@ -157,9 +157,10 @@ public class ServerAlertService(StoreRepository storeRepository,
 
     private async Task<List<string>> GetScopedUserIds(AlertSettings entity)
     {
-
         var bellUserIds = entity.GetBellUserIds();
         if (bellUserIds.Count > 0) return bellUserIds;
+
+        var customEmails = entity.GetCustomEmails().Select(e => e.ToUpperInvariant()).ToList();
 
         return entity.EmailScope switch
         {
@@ -179,6 +180,10 @@ public class ServerAlertService(StoreRepository storeRepository,
                     storeRepository.GetStoreUsers(s.Id, filterRoles: new[] { StoreRoleId.Owner }))))
                 .SelectMany(owners => owners.Select(o => o.Id))
                 .Distinct().ToList(),
+
+            EmailScope.CustomEmails => await userManager.Users
+                .Where(u => u.NormalizedEmail != null && customEmails.Contains(u.NormalizedEmail))
+                .Select(u => u.Id).ToListAsync(),
 
             _ => await userManager.Users.Select(u => u.Id).ToListAsync()
         };
