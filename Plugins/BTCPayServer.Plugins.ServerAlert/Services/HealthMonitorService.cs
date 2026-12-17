@@ -295,7 +295,7 @@ public class HealthMonitorService(
                         if (disappeared.Any())
                         {
                             // A closed channel is a one-off event with nothing to "recover", so it is sent directly.
-                            await SendMonitorAlert(
+                            var sent = await SendMonitorAlert(
                                 title: $"Store '{store.StoreName}': {disappeared.Count} Lightning channel(s) closed",
                                 message: $"{disappeared.Count} channel(s) that existed at the last check are no longer present. This may indicate a force close. Review your Lightning node for details.",
                                 severity: AnnouncementSeverity.Warning,
@@ -304,6 +304,8 @@ public class HealthMonitorService(
                                 target: target,
                                 serverAlertService: serverAlertService,
                                 settingsRepository: settingsRepository);
+
+                            if (!sent) return;
                         }
                     }
                     state.ChannelPoints[store.Id] = currentChannelPoints;
@@ -394,9 +396,7 @@ public class HealthMonitorService(
             settingsRepository: settingsRepository);
 
         // If nobody got it, keep the old fingerprint so the next check tries again.
-        // A store with no owners can never be alerted, so don't retry those forever.
-        var hasRecipients = target.BellUserIds.Count > 0 || !string.IsNullOrEmpty(target.CustomEmails);
-        if (!delivered && hasRecipients)
+        if (!delivered)
             return;
 
         await AppendLog(settingsRepository, new MonitorAlertLog
@@ -458,7 +458,7 @@ public class HealthMonitorService(
             if (hadFired && firedLevel >= status)
                 return;
 
-            await SendMonitorAlert(
+            var sent = await SendMonitorAlert(
                 title: title,
                 message: message,
                 severity: status == MonitorStatus.Critical ? AnnouncementSeverity.Critical : AnnouncementSeverity.Warning,
@@ -468,12 +468,13 @@ public class HealthMonitorService(
                 serverAlertService: serverAlertService,
                 settingsRepository: settingsRepository);
 
+            if (!sent) return;
             state.FiredAlerts[key] = status;
             await SaveState(settingsRepository);
         }
         else if (hadFired)
         {
-            await SendMonitorAlert(
+            var sent = await SendMonitorAlert(
                 title: recoveryTitle,
                 message: $"{title} has been resolved.",
                 severity: AnnouncementSeverity.Info,
@@ -483,6 +484,7 @@ public class HealthMonitorService(
                 serverAlertService: serverAlertService,
                 settingsRepository: settingsRepository);
 
+            if (!sent) return;
             state.FiredAlerts.Remove(key);
             await SaveState(settingsRepository);
         }
@@ -495,11 +497,14 @@ public class HealthMonitorService(
         var sendBell = level != MonitorStatus.Critical || delivery != AlertDelivery.EmailOnly;
         var sendEmail = level == MonitorStatus.Critical && delivery != AlertDelivery.BellOnly;
 
-        // Never fall back to a wider audience: no recipients means no bell.
+        // Never fall back to a wider audience: no recipients means no bell or email.
         if (target.BellUserIds.Count == 0)
             sendBell = false;
+        if (target.EmailScope == EmailScope.CustomEmails && string.IsNullOrEmpty(target.CustomEmails))
+            sendEmail = false;
+
         if (!sendBell && !sendEmail)
-            return false;
+            return true;
 
         var s = await settingsRepository.GetSettingAsync<ServerSettings>();
         var serverName = string.IsNullOrWhiteSpace(s?.ServerName) ? "BTCPay Server" : s.ServerName;
