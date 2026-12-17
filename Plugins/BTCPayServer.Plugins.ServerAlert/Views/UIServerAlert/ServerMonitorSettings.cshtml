@@ -27,6 +27,30 @@
                 </div>
             </div>
 
+            <div class="form-group">
+                <label class="form-label fw-semibold">Security</label>
+                <div class="d-flex align-items-start">
+                    <input asp-for="MonitorPaymentConfigChanges" type="checkbox" class="btcpay-toggle me-3" id="MonitorPaymentConfigChanges" />
+                    <label for="MonitorPaymentConfigChanges" class="form-check-label">
+                        <span class="fw-semibold">Alert when a store's payment settings change</span>
+                        <div class="text-secondary">
+                            Sends a critical alert by bell and email to the store's owners whenever a store's on-chain wallet
+                            or Lightning connection (including NWC) is added, replaced or removed. Applies to every store and runs even when the health monitor is off.
+                        </div>
+                    </label>
+                </div>
+
+                <div id="notify-admins" class="d-flex align-items-start mt-3 @(Model.MonitorPaymentConfigChanges ? "" : "d-none")">
+                    <input asp-for="NotifyAdminsOfPaymentConfigChanges" type="checkbox" class="btcpay-toggle me-3" id="NotifyAdminsOfPaymentConfigChanges" />
+                    <label for="NotifyAdminsOfPaymentConfigChanges" class="form-check-label">
+                        <span class="fw-semibold">Also notify server admins</span>
+                        <div class="text-secondary">
+                            Useful on a server you run for a single business. Leave off if you host many merchants.
+                        </div>
+                    </label>
+                </div>
+            </div>
+
             <div id="monitor-settings" class="@(Model.Enabled ? "" : "d-none")">
 
                 <div class="form-group">
@@ -49,6 +73,7 @@
                         <option value="@AlertDelivery.EmailOnly">Email only</option>
                         <option value="@AlertDelivery.BothBellAndEmail">Bell and email</option>
                     </select>
+                    <div class="form-text">Applies to critical alerts. Warnings are always sent as bell notifications only.</div>
                 </div>
 
             </div>
@@ -96,8 +121,20 @@
 
 @section PageFootContent {
     <script>
-        document.getElementById('Enabled').addEventListener('change', function () {
-            document.getElementById('monitor-settings').classList.toggle('d-none', !this.checked);
-        });
+        const enabled = document.getElementById('Enabled');
+        const monitorSettings = document.getElementById('monitor-settings');
+        if (enabled instanceof HTMLInputElement && monitorSettings) {
+            enabled.addEventListener('change', () => {
+                monitorSettings.classList.toggle('d-none', !enabled.checked);
+            });
+        }
+
+        const paymentAlerts = document.getElementById('MonitorPaymentConfigChanges');
+        const notifyAdmins = document.getElementById('notify-admins');
+        if (paymentAlerts instanceof HTMLInputElement && notifyAdmins) {
+            paymentAlerts.addEventListener('change', () => {
+                notifyAdmins.classList.toggle('d-none', !paymentAlerts.checked);
+            });
+        }
     </script>
 }

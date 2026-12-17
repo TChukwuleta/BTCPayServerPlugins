@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Client;
+using BTCPayServer.Plugins.ServerAlert.Data;
 using BTCPayServer.Plugins.ServerAlert.Services;
 using BTCPayServer.Plugins.ServerAlert.ViewModels;
 using BTCPayServer.Services.Stores;
@@ -49,7 +50,7 @@ public class UIServerAlertController(StoreRepository storeRepository,
             return View("CreateEdit", model);
         }
         var result = await serverAlertService.CreateAndSendAnnouncement(model.ToEntity(), GetServerName());
-        TempData[WellKnownTempData.SuccessMessage] = BuildSendMessage(result);
+        SetSendResultMessage(result);
         return RedirectToAction(nameof(Index));
     }
 
@@ -118,17 +119,27 @@ public class UIServerAlertController(StoreRepository storeRepository,
     {
         var msg = $"{r.BellCount} bell notification(s) sent.";
         if (r.EmailCount > 0)
-            msg += $" {r.EmailCount} email(s) dispatched.";
+            msg += $" {r.EmailCount} email(s) queued for sending.";
         else if (r.EmailScopeWasSet)
-            msg += " No emails sent — SMTP not configured or no recipients matched.";
+            msg += " No emails sent. SMTP is not configured or no recipients matched.";
+
         return msg;
+    }
+
+    private void SetSendResultMessage(PublishResult result)
+    {
+        var emailFailed = result.EmailScopeWasSet && result.EmailCount == 0;
+        var key = emailFailed ? WellKnownTempData.ErrorMessage : WellKnownTempData.SuccessMessage;
+        TempData[key] = BuildSendMessage(result);
     }
 
     [HttpGet("monitor")]
     public async Task<IActionResult> ServerMonitorSettings()
     {
         var settings = await serverAlertService.GetServerMonitorSettings();
-        return View(ServerMonitorViewModel.FromSettings(settings));
+        var vm = ServerMonitorViewModel.FromSettings(settings);
+        vm.RecentAlerts = await serverAlertService.GetMonitorLog();
+        return View(vm);
     }
 
     [HttpPost("monitor")]
@@ -138,7 +149,21 @@ public class UIServerAlertController(StoreRepository storeRepository,
         if (!ModelState.IsValid)
             return View(model);
 
-        await serverAlertService.SaveServerMonitorSettings(model.ToSettings());
+        var existing = await serverAlertService.GetServerMonitorSettings();
+        var settings = model.ToSettings();
+        await serverAlertService.SaveServerMonitorSettings(settings);
+        if (existing.MonitorPaymentConfigChanges && !settings.MonitorPaymentConfigChanges)
+        {
+            await serverAlertService.SendWithoutSaving(new AlertSettings
+            {
+                Id = System.Guid.NewGuid().ToString(),
+                Title = "Payment settings change alerts were turned off",
+                Message = $"{User.Identity?.Name ?? "An admin"} turned off alerts for store payment settings changes. " +
+                          "If this wasn't you or another admin, review the server's users and admins immediately.",
+                Severity = AnnouncementSeverity.Critical,
+                EmailScope = EmailScope.AdminsOnly
+            }, GetServerName());
+        }
         TempData[WellKnownTempData.SuccessMessage] = "Health monitor settings saved.";
         return RedirectToAction(nameof(ServerMonitorSettings));
     }

@@ -23,6 +23,9 @@ public class ServerAlertService(StoreRepository storeRepository,
 {
     public async Task<ServerMonitorSettings> GetServerMonitorSettings() => await settingsRepository.GetSettingAsync<ServerMonitorSettings>() ?? new();
 
+    public async Task<List<MonitorAlertLog>> GetMonitorLog() => 
+        (await settingsRepository.GetSettingAsync<MonitorAlertLogStore>(HealthMonitorService.LogKey))?.Entries ?? new();
+
     public async Task SaveServerMonitorSettings(ServerMonitorSettings settings) => await settingsRepository.UpdateSetting(settings);
 
     public async Task<AlertSettings?> GetAnnouncement(string id)
@@ -104,13 +107,26 @@ public class ServerAlertService(StoreRepository storeRepository,
         return await SendAlerts(serverAlert, existingAlert, serverName);
     }
 
+    public async Task<PublishResult> SendWithoutSaving(AlertSettings entity, string serverName)
+    {
+        entity.CreatedAt = DateTimeOffset.UtcNow;
+        return await Dispatch(entity, serverName);
+    }
+
     private async Task<PublishResult> SendAlerts(ServerAlertSettings serverAlert, AlertSettings entity, string serverName)
+    {
+        var result = await Dispatch(entity, serverName);
+        await settingsRepository.UpdateSetting(serverAlert);
+        return result;
+    }
+
+    private async Task<PublishResult> Dispatch(AlertSettings entity, string serverName)
     {
         var result = new PublishResult { Found = true, EmailScopeWasSet = entity.EmailScope != EmailScope.None };
         entity.IsPublished = true;
         entity.UpdatedAt = DateTimeOffset.UtcNow;
 
-        if (!entity.BellNotificationsSent)
+        if (entity.SendBell && !entity.BellNotificationsSent)
         {
             result.BellCount = await DispatchBellNotifications(entity);
             entity.BellNotificationsSent = true;
@@ -122,7 +138,6 @@ public class ServerAlertService(StoreRepository storeRepository,
             entity.EmailsSent = true;
             entity.EmailsSentCount = result.EmailCount;
         }
-        await settingsRepository.UpdateSetting(serverAlert);
         return result;
     }
 
@@ -145,6 +160,11 @@ public class ServerAlertService(StoreRepository storeRepository,
 
     private async Task<List<string>> GetScopedUserIds(AlertSettings entity)
     {
+        var bellUserIds = entity.GetBellUserIds();
+        if (bellUserIds.Count > 0) return bellUserIds;
+
+        var customEmails = entity.GetCustomEmails().Select(e => e.ToUpperInvariant()).ToList();
+
         return entity.EmailScope switch
         {
             EmailScope.AllUsers => await userManager.Users.Select(u => u.Id).ToListAsync(),
@@ -163,6 +183,10 @@ public class ServerAlertService(StoreRepository storeRepository,
                     storeRepository.GetStoreUsers(s.Id, filterRoles: new[] { StoreRoleId.Owner }))))
                 .SelectMany(owners => owners.Select(o => o.Id))
                 .Distinct().ToList(),
+
+            EmailScope.CustomEmails => await userManager.Users
+                .Where(u => u.NormalizedEmail != null && customEmails.Contains(u.NormalizedEmail))
+                .Select(u => u.Id).ToListAsync(),
 
             _ => await userManager.Users.Select(u => u.Id).ToListAsync()
         };
@@ -234,6 +258,7 @@ public class ServerAlertService(StoreRepository storeRepository,
     public async Task<bool> IsEmailSettingsConfigured()
     {
         var emailSender = await emailSenderFactory.GetEmailSender();
+        if (emailSender is null) return false;
         return (await emailSender.GetEmailSettings() ?? new EmailSettings()).IsComplete();
     }
 

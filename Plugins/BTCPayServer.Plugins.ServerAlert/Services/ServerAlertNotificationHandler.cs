@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Net;
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Plugins.ServerAlert.Data;
 
@@ -20,13 +19,14 @@ internal class ServerAlertNotificationHandler : INotificationHandler
 
         var severityPrefix = data.Severity switch
         {
-            AnnouncementSeverity.Critical => "CRITICAL — ",
-            AnnouncementSeverity.Warning => "WARNING — ",
+            AnnouncementSeverity.Critical => "CRITICAL: ",
+            AnnouncementSeverity.Warning => "WARNING: ",
             _ => ""
         };
         vm.Identifier = NotificationType;
-        vm.Body = severityPrefix + $"{WebUtility.HtmlEncode(data.Title)}: {WebUtility.HtmlEncode(Truncate(data.Message, 100))}";
+        vm.Body = $"{severityPrefix}{data.Title}: {Truncate(data.Message, 100)}";
     }
 
-    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "…";
+    private static string Truncate(string s, int max) => string.IsNullOrEmpty(s) ? string.Empty : s.Length <= max ? s : s[..max] + "…";
+
 }

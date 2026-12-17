@@ -1,5 +1,5 @@
 @using BTCPayServer.Abstractions.Contracts
-@using Microsoft.AspNetCore.Routing
+@using BTCPayServer.Client
 
 @inject IScopeProvider ScopeProvider
 @{
@@ -8,7 +8,7 @@
 
 @if (!string.IsNullOrEmpty(storeId))
 {
-    <li class="nav-item">
+    <li class="nav-item" permission="@Policies.CanModifyStoreSettings">
         <a layout-menu-item="StoreMonitor" asp-controller="UIStoreAlert" asp-action="StoreMonitorSettings" asp-route-storeId="@storeId">
             <span text-translate="true">Store Health Monitor</span>
         </a>

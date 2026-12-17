@@ -20,7 +20,7 @@
             }
             : new[]
             {
-                new { Value = (int)EmailScope.None, Text = "All stores — bell notification only" },
+                new { Value = (int)EmailScope.None, Text = "All users — bell notification only" },
                 new { Value = (int)EmailScope.AllStores, Text = "All stores" },
                 new { Value = (int)EmailScope.AllUsers, Text = "All users" },
                 new { Value = (int)EmailScope.AdminsOnly, Text = "Admins only" },
@@ -102,6 +102,7 @@
     <link rel="stylesheet" href="~/Resources/js/choices.min.css" asp-append-version="true" />
     <script src="~/Resources/js/choices.min.js" asp-append-version="true"></script>
     <script>
+        // @@ts-nocheck
         (function () {
             const sel         = document.getElementById('emailScopeSelect');
             const storePicker = document.getElementById('storePicker');
