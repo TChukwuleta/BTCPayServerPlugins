@@ -289,10 +289,6 @@ public class HealthMonitorService(
                     var currentChannelPoints = channels.Select(c => c.ChannelPoint?.ToString()).Where(cp => cp is not null).ToList();
                     var state = await GetState(settingsRepository);
                     var hadPreviousSnapshot = state.ChannelPoints.TryGetValue(store.Id, out var previousChannelPoints);
-
-                    state.ChannelPoints[store.Id] = currentChannelPoints;
-                    await SaveState(settingsRepository);
-
                     if (hadPreviousSnapshot && previousChannelPoints is { Count: > 0 })
                     {
                         var disappeared = previousChannelPoints.Except(currentChannelPoints).ToList();
@@ -310,6 +306,8 @@ public class HealthMonitorService(
                                 settingsRepository: settingsRepository);
                         }
                     }
+                    state.ChannelPoints[store.Id] = currentChannelPoints;
+                    await SaveState(settingsRepository);
                 }
             }
             catch (Exception ex)
@@ -385,10 +383,7 @@ public class HealthMonitorService(
                 target.BellUserIds.Concat(admins.Select(a => a.Id)).Distinct().ToList());
         }
 
-        // Send before saving the new snapshot, so a failed send is retried on the next check.
-        // Security alerts always go by bell and email, whatever the delivery setting:
-        // whoever made the change can simply dismiss a bell notification.
-        await SendMonitorAlert(
+        var delivered = await SendMonitorAlert(
             title: $"Store '{store.StoreName}': payment settings changed",
             message: message,
             severity: AnnouncementSeverity.Critical,
@@ -397,6 +392,12 @@ public class HealthMonitorService(
             target: target,
             serverAlertService: serverAlertService,
             settingsRepository: settingsRepository);
+
+        // If nobody got it, keep the old fingerprint so the next check tries again.
+        // A store with no owners can never be alerted, so don't retry those forever.
+        var hasRecipients = target.BellUserIds.Count > 0 || !string.IsNullOrEmpty(target.CustomEmails);
+        if (!delivered && hasRecipients)
+            return;
 
         await AppendLog(settingsRepository, new MonitorAlertLog
         {
@@ -457,8 +458,6 @@ public class HealthMonitorService(
             if (hadFired && firedLevel >= status)
                 return;
 
-            state.FiredAlerts[key] = status;
-            await SaveState(settingsRepository);
             await SendMonitorAlert(
                 title: title,
                 message: message,
@@ -468,12 +467,12 @@ public class HealthMonitorService(
                 target: target,
                 serverAlertService: serverAlertService,
                 settingsRepository: settingsRepository);
+
+            state.FiredAlerts[key] = status;
+            await SaveState(settingsRepository);
         }
         else if (hadFired)
         {
-            state.FiredAlerts.Remove(key);
-            await SaveState(settingsRepository);
-            // The recovery goes out the same way the original alert did.
             await SendMonitorAlert(
                 title: recoveryTitle,
                 message: $"{title} has been resolved.",
@@ -483,11 +482,14 @@ public class HealthMonitorService(
                 target: target,
                 serverAlertService: serverAlertService,
                 settingsRepository: settingsRepository);
+
+            state.FiredAlerts.Remove(key);
+            await SaveState(settingsRepository);
         }
     }
 
     // Warnings are bell only. Critical alerts follow the delivery setting.
-    private async Task SendMonitorAlert(string title, string message, AnnouncementSeverity severity, MonitorStatus level,
+    private async Task<bool> SendMonitorAlert(string title, string message, AnnouncementSeverity severity, MonitorStatus level,
         AlertDelivery delivery, AlertTarget target, ServerAlertService serverAlertService, SettingsRepository settingsRepository)
     {
         var sendBell = level != MonitorStatus.Critical || delivery != AlertDelivery.EmailOnly;
@@ -497,11 +499,11 @@ public class HealthMonitorService(
         if (target.BellUserIds.Count == 0)
             sendBell = false;
         if (!sendBell && !sendEmail)
-            return;
+            return false;
 
         var s = await settingsRepository.GetSettingAsync<ServerSettings>();
         var serverName = string.IsNullOrWhiteSpace(s?.ServerName) ? "BTCPay Server" : s.ServerName;
-        await serverAlertService.SendWithoutSaving(new AlertSettings
+        var result = await serverAlertService.SendWithoutSaving(new AlertSettings
         {
             Id = Guid.NewGuid().ToString(),
             Title = title,
@@ -513,6 +515,7 @@ public class HealthMonitorService(
             CustomEmailAddresses = target.CustomEmails,
             CreatedAt = DateTimeOffset.UtcNow
         }, serverName);
+        return result.BellCount + result.EmailCount > 0;
     }
 
     private async Task<AlertTarget> GetStoreOwnerTarget(string storeId, StoreRepository storeRepository)
@@ -537,16 +540,18 @@ public class HealthMonitorService(
         return await userManager.GetUsersInRoleAsync(Roles.ServerAdmin);
     }
 
-    // Reads fresh settings before writing, so a log entry never overwrites settings the admin just saved.
+    public const string LogKey = "ServerAlertMonitorLog";
+
     private static async Task AppendLog(SettingsRepository settingsRepository, MonitorAlertLog entry)
     {
-        var settings = await settingsRepository.GetSettingAsync<ServerMonitorSettings>() ?? new();
-        settings.RecentAlerts ??= new();
-        settings.RecentAlerts.Insert(0, entry);
-        if (settings.RecentAlerts.Count > MaxLogEntries)
-            settings.RecentAlerts = settings.RecentAlerts.Take(MaxLogEntries).ToList();
-        await settingsRepository.UpdateSetting(settings);
+        var log = await settingsRepository.GetSettingAsync<MonitorAlertLogStore>(LogKey) ?? new();
+        log.Entries ??= new();
+        log.Entries.Insert(0, entry);
+        if (log.Entries.Count > MaxLogEntries)
+            log.Entries = log.Entries.Take(MaxLogEntries).ToList();
+        await settingsRepository.UpdateSetting(log, LogKey);
     }
+
 
     private async Task<MonitorState> GetState(SettingsRepository settingsRepository)
     {

@@ -20,7 +20,7 @@ Automatically monitor your server and store infrastructure on a schedule. Get al
 - Lightning inbound capacity below a configurable threshold
 
 **Security check (server-wide):**
-- Alerts store owners and all server admins, by bell and email, whenever a store's on-chain wallet (xpub) or Lightning connection (including NWC) is added, replaced or removed
+- - Alerts store owners by bell and email whenever a store's on-chain wallet (xpub) or Lightning connection (including NWC) is added, replaced or removed. Server admins get these too only if they turn on "Also notify server admins"
 - Runs for every store and stays on even when the health monitor is off; turning it off alerts all admins
 - Only stores SHA256 fingerprints of the payment settings, never the xpubs or connection strings themselves
 - This warns you after a change; it can't block one. Someone with shell access to the server can bypass it

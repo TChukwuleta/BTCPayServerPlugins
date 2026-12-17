@@ -137,7 +137,9 @@ public class UIServerAlertController(StoreRepository storeRepository,
     public async Task<IActionResult> ServerMonitorSettings()
     {
         var settings = await serverAlertService.GetServerMonitorSettings();
-        return View(ServerMonitorViewModel.FromSettings(settings));
+        var vm = ServerMonitorViewModel.FromSettings(settings);
+        vm.RecentAlerts = await serverAlertService.GetMonitorLog();
+        return View(vm);
     }
 
     [HttpPost("monitor")]
@@ -149,11 +151,10 @@ public class UIServerAlertController(StoreRepository storeRepository,
 
         var existing = await serverAlertService.GetServerMonitorSettings();
         var settings = model.ToSettings();
-        settings.RecentAlerts = existing.RecentAlerts ?? new();
         await serverAlertService.SaveServerMonitorSettings(settings);
         if (existing.MonitorPaymentConfigChanges && !settings.MonitorPaymentConfigChanges)
         {
-            await serverAlertService.CreateAndSendAnnouncement(new AlertSettings
+            await serverAlertService.SendWithoutSaving(new AlertSettings
             {
                 Id = System.Guid.NewGuid().ToString(),
                 Title = "Payment settings change alerts were turned off",

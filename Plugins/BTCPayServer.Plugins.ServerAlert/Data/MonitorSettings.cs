@@ -42,6 +42,11 @@ public class MonitorState
     public Dictionary<string, List<string>> ChannelPoints { get; set; } = new();
 }
 
+public class MonitorAlertLogStore
+{
+    public List<MonitorAlertLog> Entries { get; set; } = new();
+}
+
 public class PaymentConfigSnapshot
 {
     public Dictionary<string, string> Fingerprints { get; set; } = new();

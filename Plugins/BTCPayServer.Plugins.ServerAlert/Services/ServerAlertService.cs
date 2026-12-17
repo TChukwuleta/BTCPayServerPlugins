@@ -23,6 +23,9 @@ public class ServerAlertService(StoreRepository storeRepository,
 {
     public async Task<ServerMonitorSettings> GetServerMonitorSettings() => await settingsRepository.GetSettingAsync<ServerMonitorSettings>() ?? new();
 
+    public async Task<List<MonitorAlertLog>> GetMonitorLog() => 
+        (await settingsRepository.GetSettingAsync<MonitorAlertLogStore>(HealthMonitorService.LogKey))?.Entries ?? new();
+
     public async Task SaveServerMonitorSettings(ServerMonitorSettings settings) => await settingsRepository.UpdateSetting(settings);
 
     public async Task<AlertSettings?> GetAnnouncement(string id)
